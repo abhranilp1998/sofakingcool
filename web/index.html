@@ -18,21 +18,29 @@
 
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="SofaKingCool!">
+  <meta name="description" content="Apps for travel, music and exploring the night sky by Abhranil Paul.">
+  <meta name="theme-color" content="#101939">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="sofakingcool">
+  <meta name="apple-mobile-web-app-title" content="SofaKingCool">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png"/>
 
-  <title>sofakingcool</title>
+  <title>Abhranil Paul · SofaKingCool</title>
   <link rel="manifest" href="manifest.json">
 </head>
-<body>
+<body style="background:#101939">
+  <img id="loading" src="mark.svg" width="64" height="64" alt="Loading SofaKingCool"
+       style="position:fixed;inset:0;margin:auto;border-radius:20px">
+  <script>
+    window.addEventListener('flutter-first-frame', () => {
+      document.getElementById('loading')?.remove();
+    }, {once: true});
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

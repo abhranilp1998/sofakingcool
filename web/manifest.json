@@ -1,12 +1,12 @@
 {
-    "name": "sofakingcool",
-    "short_name": "sofakingcool",
+    "name": "SofaKingCool",
+    "short_name": "SofaKingCool",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "SofaKingCool!",
-    "orientation": "portrait-primary",
+    "background_color": "#101939",
+    "theme_color": "#101939",
+    "description": "Abhranil Paul’s interactive portfolio of apps for travel, music and the night sky.",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {
