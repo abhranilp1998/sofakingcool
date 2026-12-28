@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -48,7 +49,9 @@ Future<void> open(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(loadProfileFonts);
+  // FontLoader waits indefinitely in the web widget-test harness. Verify real
+  // font metrics on the VM and run the input checks on both renderers.
+  if (!kIsWeb) setUpAll(loadProfileFonts);
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   test('Preview links temporarily override a saved scene', () async {

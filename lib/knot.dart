@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -241,6 +242,9 @@ class _KnotState extends State<Knot> with SingleTickerProviderStateMixin {
             onPointerCancel: active ? (_) => _hold(false) : null,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
+              // Web browsers may coalesce an entire pen stroke into one move.
+              // Once a pan wins, include the travel from initial contact.
+              dragStartBehavior: DragStartBehavior.down,
               onTap: active ? _reset : null,
               onPanStart: !active
                   ? null
