@@ -1,7 +1,7 @@
 name: sofakingcool
 description: "Abhranil Paul • SofaKingCool"
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ^3.13.0
@@ -38,6 +38,7 @@ flutter:
     - shaders/liquid.frag
     - shaders/knot.frag
     - shaders/water.frag
+    - shaders/card_reflection.frag
   fonts:
     - family: Inter
       fonts:

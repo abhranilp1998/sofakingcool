@@ -37,15 +37,7 @@ Future<void> mount(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async {
-    // The test runner's default square glyphs can push the lower corner
-    // outside the viewport. Match the font metrics used by the web build.
-    for (final family in ['Inter', 'Outfit']) {
-      final font = FontLoader(family);
-      font.addFont(rootBundle.load('assets/${family.toLowerCase()}.ttf'));
-      await font.load();
-    }
-  });
+  setUpAll(loadProfileFonts);
   for (final size in const [
     Size(320, 568),
     Size(390, 844),
@@ -92,7 +84,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Pointer lights and tilts the panel without moving actions', (
+  testWidgets('Pointer tilts the panel and keeps the actions easy to hit', (
     tester,
   ) async {
     await mount(tester, const Size(1280, 720));
@@ -113,7 +105,8 @@ void main() {
     ]) {
       await mouse.moveTo(location);
       await advance(tester, 450);
-      expect(tester.getRect(button), before);
+      expect(button.hitTestable(), findsOneWidget);
+      expect((tester.getCenter(button) - before.center).distance, lessThan(10));
       expect(
         tester.widget<Transform>(surface).transform,
         isNot(equals(origin)),
@@ -190,4 +183,102 @@ void main() {
     expect(find.textContaining('tilt'), findsNothing);
     expect(find.text('View projects'), findsOneWidget);
   });
+
+  testWidgets(
+    'Card, lettering and controls share one pivot through hover and release',
+    (tester) async {
+      await mount(tester, const Size(1280, 720));
+      final plane = find.byKey(const ValueKey('glass-plane'));
+      final center = tester.getCenter(plane);
+      final anchors = {
+        for (final finder in [
+          find.text('Abhranil Paul'),
+          find.text('CREATIVE DEVELOPER'),
+          find.textContaining('I build apps').first,
+          find.text('View projects'),
+          find.text('GitHub'),
+        ])
+          finder: tester.getCenter(finder),
+      };
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer(location: center);
+      addTearDown(pointer.removePointer);
+      for (final position in [
+        const Offset(21, 120),
+        const Offset(1260, 690),
+        anchors.values.first,
+        const Offset(-1, -1),
+      ]) {
+        await pointer.moveTo(position);
+        for (final ms in [50, 100, 200, 500]) {
+          await advance(tester, ms);
+          final projection = tester.widget<Transform>(plane).transform;
+          for (final entry in anchors.entries) {
+            final expected =
+                center +
+                MatrixUtils.transformPoint(projection, entry.value - center);
+            expect(
+              (tester.getCenter(entry.key) - expected).distance,
+              lessThan(.01),
+            );
+          }
+        }
+        if (position.dx > 0) {
+          expect(
+            (tester.getCenter(anchors.keys.first) - anchors.values.first)
+                .distance,
+            greaterThan(1),
+          );
+        }
+      }
+      expect(tester.getCenter(anchors.keys.first), anchors.values.first);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Projects fades and lifts as one sheet on open and close', (
+    tester,
+  ) async {
+    await mount(tester, const Size(1280, 720));
+    final fade = find.byKey(const ValueKey('projects-fade'));
+    double opacity() => tester.widget<FadeTransition>(fade).opacity.value;
+    final title = find.text('Selected projects');
+    await tester.tap(find.text('View projects'));
+    await advance(tester, 150);
+    expect(opacity(), inExclusiveRange(0, 1));
+    final opening = tester.getRect(title);
+    await advance(tester, 250);
+    final open = tester.getRect(title);
+    expect(opacity(), 1);
+    expect(open.width, closeTo(opening.width, .01));
+    expect(opening.top - open.top, inExclusiveRange(0, 20));
+    await tester.tap(find.byTooltip('Close'));
+    await advance(tester, 150);
+    expect(opacity(), inExclusiveRange(0, 1));
+    expect(tester.getRect(title).top, greaterThan(open.top));
+    await advance(tester, 250);
+    expect(title, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final reduce in [false, true]) {
+    testWidgets(
+      'Projects respects ${reduce ? "system" : "manual"} reduced motion',
+      (tester) async {
+        await mount(tester, const Size(390, 844), reduce: reduce);
+        if (!reduce) {
+          await tester.tap(find.text('Motion'));
+          await tester.pump();
+        }
+        await tester.tap(find.text('View projects'));
+        await tester.pump();
+        final fade = find.byKey(const ValueKey('projects-fade'));
+        expect(tester.widget<FadeTransition>(fade).opacity.value, 1);
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Selected projects'), findsNothing);
+      },
+    );
+  }
 }

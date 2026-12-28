@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sofakingcool/glass.dart';
 import 'package:sofakingcool/knot.dart';
+import 'package:sofakingcool/sculpture.dart';
 
 import 'motion_helpers.dart';
 
@@ -173,6 +174,7 @@ void main() {
   const sidePixels = 96;
   Future<ByteData> renderKnot(
     ui.FragmentShader? shader, {
+    Sculpture? form,
     double yaw = 0,
     double phase = 0,
     Rect? imageBounds,
@@ -181,6 +183,7 @@ void main() {
     final recorder = ui.PictureRecorder();
     final painter = KnotPainter(
       shader: shader,
+      form: form,
       orbit: Offset(yaw, 0),
       light: Offset.zero,
       pixelRatio: 1,
@@ -285,6 +288,59 @@ void main() {
         expect(front.length, inInclusiveRange(2000, 7100));
         expect(side.length, greaterThan(1000));
         expect(front.difference(side).length, greaterThan(700));
+      } finally {
+        scene.dispose();
+      }
+    });
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Four distinct volumes turn and blend through new silhouettes', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      // Hold the lighting, photograph and camera fixed. Differences in the
+      // coverage mask must come from geometry, independent of theme colors.
+      final scene = await Scene.load();
+      try {
+        Future<Set<int>> mask(Sculpture form, double yaw) async {
+          final pixels = await renderKnot(scene.knot, form: form, yaw: yaw);
+          final coverage = {
+            for (var i = 0; i < sidePixels * sidePixels; ++i)
+              if (pixels.getUint8(4 * i + 3) > 128) i,
+          };
+          expect(coverage.length, inInclusiveRange(750, 7100));
+          expect(
+            coverage.any(
+              (i) =>
+                  i % sidePixels == 0 ||
+                  i % sidePixels == sidePixels - 1 ||
+                  i < sidePixels ||
+                  i >= sidePixels * (sidePixels - 1),
+            ),
+            isFalse,
+            reason: 'The glass must not touch the edges of its paint bounds.',
+          );
+          return coverage;
+        }
+
+        int difference(Set<int> a, Set<int> b) =>
+            a.difference(b).length + b.difference(a).length;
+        final forms = Sculpture.forms;
+        final fronts = [for (final form in forms) await mask(form, 0)];
+        for (int i = 0; i < forms.length; i++) {
+          for (var j = 0; j < i; j++) {
+            expect(difference(fronts[i], fronts[j]), greaterThan(550));
+          }
+          final side = await mask(forms[i], 1.32);
+          expect(difference(fronts[i], side), greaterThan(350));
+          final next = (i + 1) % forms.length;
+          final midpoint = await mask(forms[i].toward(forms[next], .5), 0);
+          expect(difference(fronts[i], midpoint), greaterThan(400));
+          expect(difference(fronts[next], midpoint), greaterThan(400));
+          final between = await mask(forms[i].toward(forms[next], .51), 0);
+          expect(difference(midpoint, between), lessThan(350));
+        }
       } finally {
         scene.dispose();
       }

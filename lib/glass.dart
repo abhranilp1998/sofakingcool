@@ -16,13 +16,24 @@ class Scene {
     this.knot, {
     this.water,
     this.mirror,
+    this.cardMirror,
     this.lens,
     this.landscape = Landscape.lake,
-  });
+  }) {
+    samplePrevious(null);
+  }
+
+  // A second environment sampler lets both paths through the changing
+  // geometry see the same transition as the background, even at the rim.
+  void samplePrevious(Scene? previous) {
+    knot?.setImageSampler(1, previous?.image ?? image);
+    mirror?.setImageSampler(1, previous?.image ?? image);
+  }
 
   final Landscape landscape;
   final ui.FragmentShader? water;
   final ui.FragmentShader? mirror;
+  final ui.FragmentShader? cardMirror;
   final ui.FragmentShader? lens;
   final frame = ValueNotifier<KnotFrame?>(null);
   void reflect(KnotFrame value) => frame.value = value;
@@ -66,6 +77,7 @@ class Scene {
       shaderFor('shaders/water.frag'),
       shaderFor('shaders/knot.frag'),
       shaderFor('shaders/liquid.frag'),
+      shaderFor('shaders/card_reflection.frag'),
     ]);
     return Scene(
       image,
@@ -75,6 +87,7 @@ class Scene {
       water: shaders[2],
       mirror: shaders[3],
       lens: shaders[4],
+      cardMirror: shaders[5],
     );
   }
 
@@ -84,6 +97,7 @@ class Scene {
     frame.dispose();
     water?.dispose();
     mirror?.dispose();
+    cardMirror?.dispose();
     lens?.dispose();
     image.dispose();
   }
@@ -95,10 +109,14 @@ class GlassLens extends StatelessWidget {
   const GlassLens({
     super.key,
     required this.scene,
+    required this.layers,
     required this.scroll,
     required this.child,
+    required this.radius,
   });
+  final double radius;
   final Scene? scene;
+  final List<SceneLayer> layers;
   final ScrollController scroll;
   final Widget child;
 
@@ -107,27 +125,52 @@ class GlassLens extends StatelessWidget {
     final viewport = MediaQuery.sizeOf(context);
     Offset origin() =>
         (context.findRenderObject()! as RenderBox).localToGlobal(Offset.zero);
+    Widget lens(Scene? layer) => CustomPaint(
+      painter: _Pane(
+        layer,
+        viewport,
+        radius,
+        Offset.zero,
+        Offset.zero,
+        0,
+        const [],
+        origin,
+        scroll,
+        lens: true,
+      ),
+    );
     return RepaintBoundary(
-      child: CustomPaint(
-        painter: _Pane(
-          scene,
-          viewport,
-          27,
-          Offset.zero,
-          Offset.zero,
-          0,
-          Offset.zero,
-          0,
-          0,
-          origin,
-          scroll,
-          lens: true,
-        ),
-        child: child,
+      child: Stack(
+        children: [
+          Positioned.fill(child: _blendGlass(scene, layers, lens)),
+          child,
+        ],
       ),
     );
   }
 }
+
+typedef SceneLayer = ({Scene scene, double opacity});
+
+// Both glass surfaces must follow the landscape even during a second swipe.
+// Keep interactive content outside the blend so it has only one hit target.
+Widget _blendGlass(
+  Scene? scene,
+  List<SceneLayer> layers,
+  Widget Function(Scene?) paint,
+) {
+  if (layers.isEmpty) return paint(scene);
+  return Stack(
+    fit: StackFit.expand,
+    children: [
+      for (final layer in layers)
+        Opacity(opacity: layer.opacity, child: paint(layer.scene)),
+    ],
+  );
+}
+
+typedef GlassLight = ({Offset position, double power});
+typedef _Wave = ({Offset center, double age, double amplitude});
 
 class Glass extends StatefulWidget {
   const Glass({
@@ -137,13 +180,21 @@ class Glass extends StatefulWidget {
     required this.scroll,
     required this.pointer,
     required this.builder,
+    this.layers = const [],
+    this.planeKey,
   });
 
   final Scene? scene;
   final bool motion;
   final ScrollController scroll;
   final ValueListenable<Offset?> pointer;
-  final Widget Function(ValueListenable<Offset> tilt) builder;
+  final Widget Function(
+    ValueListenable<Offset> tilt,
+    ValueListenable<GlassLight> light,
+  )
+  builder;
+  final List<SceneLayer> layers;
+  final GlobalKey? planeKey;
 
   @override
   State<Glass> createState() => _GlassState();
@@ -153,43 +204,59 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
   late final Ticker ticker = createTicker(_tick);
   final frame = ValueNotifier(0);
   final tiltSignal = ValueNotifier(Offset.zero);
+  final lightSignal = ValueNotifier<GlassLight>((
+    position: Offset.zero,
+    power: 0,
+  ));
   Duration previous = Duration.zero;
   Offset tilt = Offset.zero;
   Offset target = Offset.zero;
   Offset velocity = Offset.zero;
   Offset? pointer;
-  Offset trail = Offset.zero;
+  Offset light = Offset.zero;
+  Offset lean = Offset.zero;
+  Offset leverage = Offset.zero;
   double power = 0;
   double goal = 0;
-  double phase = 0;
-  double swell = 0;
+  List<_Wave> waves = const [];
+  Offset? lastDrop;
+  double sinceDrop = 1;
 
   @override
   void initState() {
     super.initState();
     widget.pointer.addListener(_track);
+    widget.scroll.addListener(_track);
   }
 
   void _track() {
     if (!widget.motion) return;
     final position = widget.pointer.value;
-    if (position == null) {
+    final view = MediaQuery.sizeOf(context);
+    if (position == null || !(Offset.zero & view).contains(position)) {
       target = Offset.zero;
       goal = 0;
     } else {
-      // Tilt uses the whole viewport. The lens and its wake stay in panel space.
-      final view = MediaQuery.sizeOf(context);
+      // The sculpture follows the full viewport. Local leverage makes
+      // crossing the panel feel consistent even in a very tall window.
+      final size = context.size!;
       final local = position - _origin();
-      if (goal == 0) {
-        trail = local;
-        swell = .45;
-      }
+      final relative = local - size.center(Offset.zero);
+      final outside = Offset(
+        math.max(0, relative.dx.abs() - size.width / 2),
+        math.max(0, relative.dy.abs() - size.height / 2),
+      );
+      goal = math.exp(-outside.distanceSquared / 9000);
+      leverage = Offset(
+        (relative.dx * 2 / size.width).clamp(-1.0, 1.0),
+        (relative.dy * 2 / size.height).clamp(-1.0, 1.0),
+      );
+      if (power < .01) light = local;
       pointer = local;
       target = Offset(
         2 * position.dx / view.width - 1,
         2 * position.dy / view.height - 1,
       );
-      goal = 1;
     }
     if (!ticker.isActive) {
       previous = Duration.zero;
@@ -200,36 +267,87 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
   void _tick(Duration elapsed) {
     final dt = ((elapsed - previous).inMicroseconds / 1e6).clamp(0.0, .1);
     previous = elapsed;
-    // Exact damped spring step. The glass overshoots slightly and settles
-    // with the same timing at different screen refresh rates.
-    const rate = 13.0;
+    // Critically damped motion keeps the type still at the end of a sweep.
+    // The liquid wake can keep moving after the plane has settled.
+    const rate = 23.0;
     final falloff = math.exp(-rate * dt);
-    final c = falloff * math.cos(rate * dt);
-    final s = falloff * math.sin(rate * dt);
     final offset = tilt - target;
-    tilt = target + offset * (c + s) + velocity * (s / rate);
-    velocity = velocity * (c - s) - offset * (2 * rate * s);
-    power += (goal - power) * (1 - math.exp(-15 * dt));
+    final impulse = velocity + offset * rate;
+    tilt = target + (offset + impulse * dt) * falloff;
+    velocity = (velocity - impulse * (rate * dt)) * falloff;
+    power += (goal - power) * (1 - math.exp(-17 * dt));
+    lean = Offset.lerp(lean, leverage * goal, 1 - math.exp(-14 * dt))!;
+    final distance = (pointer ?? light) - light;
+    light += distance * (1 - math.exp(-38 * dt));
 
-    final distance = (pointer ?? trail) - trail;
-    trail += distance * (1 - math.exp(-10 * dt));
-    final wave = (distance.distance / 110).clamp(0.0, 1.0);
-    swell += (wave - swell) * (1 - math.exp(-(wave > swell ? 18 : 5) * dt));
-    phase = (phase + dt * 9) % (2 * math.pi);
-
+    // A moving fingertip leaves disturbances behind in the material. Their
+    // centers stay put when the pointer changes direction or exits the card.
+    sinceDrop = math.min(.16, sinceDrop + dt);
+    final travel = (light - (lastDrop ?? light)).distance;
+    final emit =
+        goal > .35 && sinceDrop >= .085 && (lastDrop == null || travel > 12);
+    if (emit || waves.isNotEmpty) {
+      waves = [
+        if (emit)
+          (
+            center: light,
+            age: 0.0,
+            amplitude: lastDrop == null
+                ? .32
+                : (travel / sinceDrop / 850).clamp(.12, 1.0),
+          ),
+        for (final wave in waves.take(emit ? 3 : 4))
+          if (wave.age + dt < .62)
+            (
+              center: wave.center,
+              age: wave.age + dt,
+              amplitude: wave.amplitude,
+            ),
+      ];
+    }
+    if (emit) {
+      sinceDrop = 0;
+      lastDrop = light;
+    } else if (goal < .01) {
+      lastDrop = null;
+    }
     if ((tilt - target).distance < .001 &&
         velocity.distance < .01 &&
         (power - goal).abs() < .001 &&
-        swell < .004) {
+        (lean - leverage * goal).distance < .001 &&
+        distance.distance < .05 &&
+        waves.isEmpty) {
       tilt = target;
       velocity = Offset.zero;
       power = goal;
-      swell = 0;
-      trail = pointer ?? trail;
+      lean = leverage * goal;
+      light = pointer ?? light;
       ticker.stop();
     }
     tiltSignal.value = tilt;
+    lightSignal.value = (position: _origin() + light, power: power);
     frame.value++;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = MediaQuery.sizeOf(context);
+    if (size != _viewport) {
+      _viewport = size;
+      waves = const [];
+      lastDrop = null;
+      _refreshPointer();
+    }
+  }
+
+  Size? _viewport;
+
+  void _refreshPointer() {
+    if (widget.pointer.value == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _track();
+    });
   }
 
   @override
@@ -239,10 +357,20 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
       oldWidget.pointer.removeListener(_track);
       widget.pointer.addListener(_track);
     }
+    if (oldWidget.scroll != widget.scroll) {
+      oldWidget.scroll.removeListener(_track);
+      widget.scroll.addListener(_track);
+    }
+    if (widget.motion && !oldWidget.motion) _refreshPointer();
     if (!widget.motion) {
       ticker.stop();
       tiltSignal.value = tilt = target = velocity = Offset.zero;
-      power = goal = swell = 0;
+      power = goal = 0;
+      lightSignal.value = (position: Offset.zero, power: 0);
+      light = lean = leverage = Offset.zero;
+      waves = const [];
+      lastDrop = null;
+      sinceDrop = 1;
       pointer = null;
     }
   }
@@ -250,9 +378,11 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
   @override
   void dispose() {
     widget.pointer.removeListener(_track);
+    widget.scroll.removeListener(_track);
     ticker.dispose();
     frame.dispose();
     tiltSignal.dispose();
+    lightSignal.dispose();
     super.dispose();
   }
 
@@ -261,56 +391,66 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
     final viewport = MediaQuery.sizeOf(context);
     final colors = Theme.of(context).colorScheme;
     final radius = viewport.width < 580 ? 30.0 : 42.0;
-    // The pointer, content, semantics and hit areas never inherit the tilt.
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: IgnorePointer(
-            child: AnimatedBuilder(
-              animation: frame,
-              builder: (_, _) {
-                final ax = -tilt.dy * .085;
-                final ay = tilt.dx * .09;
-                return Transform(
-                  alignment: Alignment.center,
-                  transform: Matrix4.identity()
-                    ..setEntry(3, 2, tilt == Offset.zero ? 0 : .0008)
-                    ..rotateX(ax)
-                    ..rotateY(ay),
+    // One perspective and one pivot for the glass, type, sculpture and hit
+    // tests. Cache the layout while the spring updates the whole plane.
+    return AnimatedBuilder(
+      animation: frame,
+      child: RepaintBoundary(child: widget.builder(tiltSignal, lightSignal)),
+      builder: (_, content) {
+        final ax = -tilt.dy * .052 - lean.dy * .075;
+        final ay = tilt.dx * .062 + lean.dx * .065;
+        final shift = Offset(tilt.dx * 5, tilt.dy * 3 - power * 4);
+        Widget pane(Scene? scene) => CustomPaint(
+          painter: _Pane(
+            scene,
+            viewport,
+            radius,
+            Offset(ax, ay),
+            light - shift,
+            power,
+            waves,
+            () => _origin() + shift,
+            widget.scroll,
+          ),
+        );
+        return Transform(
+          key: const ValueKey('glass-plane'),
+          alignment: Alignment.center,
+          transform: Matrix4.translationValues(shift.dx, shift.dy, 0)
+            ..multiply(
+              Matrix4.identity()
+                ..setEntry(3, 2, ax == 0 && ay == 0 ? 0 : .00042)
+                ..rotateX(ax)
+                ..rotateY(ay),
+            ),
+          child: Stack(
+            key: widget.planeKey,
+            children: [
+              Positioned.fill(
+                child: IgnorePointer(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(radius),
                       boxShadow: [
                         BoxShadow(
                           color: colors.onPrimary.withValues(alpha: .39),
-                          blurRadius: 50,
-                          offset: Offset(-tilt.dx * 12, 24 - tilt.dy * 10),
+                          blurRadius: 45 + 12 * power,
+                          offset: Offset(
+                            -tilt.dx * 12 - lean.dx * 9,
+                            22 + 8 * power - tilt.dy * 10 - lean.dy * 8,
+                          ),
                         ),
                       ],
                     ),
-                    child: CustomPaint(
-                      painter: _Pane(
-                        widget.scene,
-                        viewport,
-                        radius,
-                        Offset(ax, ay),
-                        pointer ?? Offset.zero,
-                        power,
-                        trail,
-                        phase,
-                        swell,
-                        _origin,
-                        widget.scroll,
-                      ),
-                    ),
+                    child: _blendGlass(widget.scene, widget.layers, pane),
                   ),
-                );
-              },
-            ),
+                ),
+              ),
+              content!,
+            ],
           ),
-        ),
-        RepaintBoundary(child: widget.builder(tiltSignal)),
-      ],
+        );
+      },
     );
   }
 
@@ -326,9 +466,7 @@ class _Pane extends CustomPainter {
     this.angles,
     this.pointer,
     this.power,
-    this.trail,
-    this.phase,
-    this.swell,
+    this.waves,
     this.origin,
     ScrollController scroll, {
     this.lens = false,
@@ -340,9 +478,7 @@ class _Pane extends CustomPainter {
   final Offset angles;
   final Offset pointer;
   final double power;
-  final Offset trail;
-  final double phase;
-  final double swell;
+  final List<_Wave> waves;
   final Offset Function() origin;
 
   @override
@@ -380,16 +516,20 @@ class _Pane extends CustomPainter {
       pointer.dy,
       power,
       radius,
-      trail.dx,
-      trail.dy,
-      phase,
-      swell,
+      for (final wave in waves) ...[
+        wave.center.dx,
+        wave.center.dy,
+        wave.age,
+        wave.amplitude,
+      ],
+      for (var i = waves.length; i < 4; i++) ...[0.0, 0.0, 0.0, 0.0],
       ink.r,
       ink.g,
       ink.b,
       scene!.landscape.shore,
       scene!.landscape.index.toDouble(),
       scene!.frame.value?.time ?? 0.0,
+      lens ? 1.0 : 0.0,
     ];
     for (var i = 0; i < params.length; i++) {
       shader.setFloat(i, params[i]);
@@ -403,9 +543,7 @@ class _Pane extends CustomPainter {
       viewport != old.viewport ||
       power != old.power ||
       pointer != old.pointer ||
-      trail != old.trail ||
-      phase != old.phase ||
-      swell != old.swell ||
+      waves != old.waves ||
       angles != old.angles ||
       radius != old.radius;
 }

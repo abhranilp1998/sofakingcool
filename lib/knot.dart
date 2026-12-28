@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'knot_mesh.dart';
+import 'sculpture.dart';
 
 /// The reflected pass uses exactly the same pose as the visible sculpture.
 typedef KnotFrame = ({
@@ -19,7 +20,7 @@ typedef KnotFrame = ({
   double pixelRatio,
 });
 
-/// A movable (2,3) torus knot. The material and its environment stay in the
+/// A movable glass sculpture. The material and its environment stay in the
 /// same world while the object turns. Dragging sets the angle from which the
 /// idle motion will resume.
 class Knot extends StatefulWidget {
@@ -32,10 +33,16 @@ class Knot extends StatefulWidget {
     this.onFrame,
     this.shore = 0,
     this.sceneIndex = 0,
+    this.form,
+    this.blend = 1,
+    this.oldBounds,
   });
   final ValueChanged<KnotFrame>? onFrame;
   final double shore;
   final int sceneIndex;
+  final Sculpture? form;
+  final double blend;
+  final Rect? oldBounds;
   final ui.FragmentShader? shader;
   final Rect? imageBounds;
   final ValueListenable<Offset> tilt;
@@ -102,8 +109,10 @@ class _KnotState extends State<Knot> with SingleTickerProviderStateMixin {
         (2 * math.pi);
     time += dt;
     flow.value = (flow.value + dt * (.94 + energy * 1.6)) % (2 * math.pi);
-    // Only publish once the box has a layout. Reuse the motion ticker so
-    // both passes pause together, including under system reduced motion.
+    _publishPose();
+  }
+
+  void _publishPose() {
     final box = context.findRenderObject() as RenderBox?;
     if (widget.onFrame != null && box != null && box.hasSize) {
       widget.onFrame!((
@@ -196,10 +205,16 @@ class _KnotState extends State<Knot> with SingleTickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     final active = widget.motion;
+    if (!active && widget.onFrame != null) {
+      // Even a frozen scene needs one pose after layout or a resize.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !widget.motion) _publishPose();
+      });
+    }
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     final scroll = Scrollable.maybeOf(context)?.position;
     return Semantics(
-      label: 'Glass trefoil knot',
+      label: Sculpture.labels[widget.sceneIndex],
       image: !active,
       hint: active
           ? 'Drag or use arrow keys to rotate. Tap or press Enter to reset.'
@@ -268,6 +283,9 @@ class _KnotState extends State<Knot> with SingleTickerProviderStateMixin {
                           time: time,
                           shore: widget.shore,
                           sceneIndex: widget.sceneIndex,
+                          form: widget.form,
+                          blend: widget.blend,
+                          oldBounds: widget.oldBounds,
                           phase: phase,
                           energy: energy,
                           pixelRatio: pixelRatio,
@@ -301,6 +319,9 @@ class KnotPainter extends CustomPainter {
     this.time = 0,
     this.shore = 0,
     this.sceneIndex = 0,
+    this.form,
+    this.blend = 1,
+    this.oldBounds,
     this.mirrorBase = 0,
     this.mirrorScale = 0,
     Listenable? scroll,
@@ -310,6 +331,9 @@ class KnotPainter extends CustomPainter {
   final double time;
   final double shore;
   final int sceneIndex;
+  final Sculpture? form;
+  final double blend;
+  final Rect? oldBounds;
   final double mirrorBase;
   final double mirrorScale;
   final ui.FragmentShader? shader;
@@ -321,9 +345,10 @@ class KnotPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final shape = form ?? Sculpture.forms[sceneIndex];
     final material = shader;
     if (material == null) {
-      paintKnotMesh(canvas, size, orbit);
+      paintKnotMesh(canvas, size, orbit, shape);
       return;
     }
     final bounds = imageBounds ?? (Offset.zero & size);
@@ -347,7 +372,14 @@ class KnotPainter extends CustomPainter {
       ..setFloat(15, shore)
       ..setFloat(16, mirrorBase)
       ..setFloat(17, sceneIndex.toDouble())
-      ..setFloat(18, mirrorScale);
+      ..setFloat(18, mirrorScale)
+      ..setFloat(19, shape.knot)
+      ..setFloat(20, shape.ribbon)
+      ..setFloat(21, shape.stones)
+      ..setFloat(22, shape.orbits)
+      ..setFloat(23, blend)
+      ..setFloat(24, bounds.width / (oldBounds ?? bounds).width)
+      ..setFloat(25, bounds.height / (oldBounds ?? bounds).height);
     canvas.drawRect(
       (Offset.zero & size).inflate(mirrorBase > 0 ? size.width * .1 : 0),
       Paint()..shader = material,
@@ -363,6 +395,9 @@ class KnotPainter extends CustomPainter {
       mirrorBase != old.mirrorBase ||
       mirrorScale != old.mirrorScale ||
       sceneIndex != old.sceneIndex ||
+      form != old.form ||
+      blend != old.blend ||
+      oldBounds != old.oldBounds ||
       origin != old.origin ||
       shader != old.shader ||
       light != old.light ||

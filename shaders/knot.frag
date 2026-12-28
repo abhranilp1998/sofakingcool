@@ -15,7 +15,11 @@ uniform float uShore;
 uniform float uMirrorBase;
 uniform float uScene;
 uniform float uMirrorScale;
+uniform vec4 uForm;
+uniform float uBlend;
+uniform vec2 uOldScale;
 uniform sampler2D uSky;
+uniform sampler2D uOldSky;
 out vec4 fragColor;
 
 const float tube = 0.176;
@@ -30,7 +34,7 @@ mat2 turn(float a) {
 // Implicit (2,3) torus knot. A meridian cuts through two opposing strands.
 // They rotate by 3/2 of the azimuth. Computing the squared projection with
 // the triple-angle identity avoids a branch cut where the strands exchange.
-float field(vec3 p) {
+float trefoil(vec3 p) {
     float rho = max(length(p.xy), 0.0001);
     vec2 u = p.xy / rho;
     vec2 phase = u * (4.0 * u * u - 3.0) * vec2(1.0, -1.0);
@@ -56,14 +60,100 @@ float field(vec3 p) {
     float across = rho * (majorRadius + strand.x) * a2 * (1.0-a2/12.0);
     vec2 offset = q-strand;
     float distance3D = sqrt(dot(offset,offset) + across);
-    // At the bisector both strands are equally near. Stay conservative
-    // in that empty region until a single candidate can be followed.
-    float dist = mix(twistRadius,distance3D,smoothstep(0.001,0.065,along));
+    // Both strands are equally near on the bisector. Extend the distance
+    // through that region rather than leaving a constant-distance sheet
+    // that becomes a thin visible fin when another volume is blended in.
+    float bisector = sqrt(twistRadius*twistRadius + .72*q2);
+    float dist = mix(bisector, distance3D, smoothstep(0.0,.094,along));
+    dist = max(dist, length(p) - (majorRadius + twistRadius));
     // A slow wave travels around the actual tube. The radius varies on
     // both faces, so the silhouette and the path through the glass agree.
     float tide = dot(phase,uFlow) + 0.55 * dot(p.xy,vec2(uFlow.y,-uFlow.x));
     float swell = (0.008 + 0.009*uEnergy) * tide;
     return (dist - tube - swell) * 0.79;
+}
+
+// A continuous band swept up and down twice around a horizontal circle.
+// Viewed from the front its two lobes cross at different depths.
+float ribbon(vec3 p) {
+    p.xy = mat2(.785, .619, -.619, .785) * p.xy;
+    float r = max(.0001, length(p.xz));
+    vec2 u = p.xz / max(.31,r);
+    float wave = 2.0*u.x*u.y;
+    float width = .166 + .034*u.y + .014*dot(u,uFlow);
+    vec2 section = vec2((r-.691)*1.19, (p.y-.372*wave)*.79);
+    return (length(section) - width) * .67;
+}
+
+// Ellipsoid distance, corrected by the gradient so that the grazing rays
+// converge at the ends of the flattened stones as well as on their crowns.
+float pebble(vec3 p, vec3 radii) {
+    vec3 q = p/radii;
+    float k = length(q);
+    float gradient = length(q/radii) / max(.0001,k);
+    // The gradient correction gets steep near the ends of a very flat
+    // ellipsoid. Ease it towards a conservative bound while the glass joins.
+    float bound = mix(1.0/radii.y, gradient, .25+.75*uForm.z);
+    return (k-1.0) / max(1.0, bound);
+}
+
+float merge(float a, float b, float radius) {
+    float h = max(0.0, radius-abs(a-b))/radius;
+    return min(a,b) - .25*radius*h*h;
+}
+
+float cairn(vec3 p) {
+    p.xy = mat2(.445, .896, -.896, .445) * p.xy;
+    p.y += .057*p.x*p.z + .035*(p.x*p.x-p.z*p.z);
+    vec3 bottom = p - vec3(.02,-.496,.018);
+    vec3 middle = p - vec3(-.104,.018,-.03);
+    vec3 top = p - vec3(.093,.517,.045);
+    bottom.y -= .071*bottom.x;
+    middle.y += .119*middle.x;
+    top.y -= .14*top.x;
+    middle.xz = mat2(.78,.626,-.626,.78)*middle.xz;
+    float a = pebble(bottom,vec3(.794,.193,.535));
+    float b = pebble(middle,vec3(.663,.209,.474));
+    float c = pebble(top,vec3(.403,.208,.345));
+    float radius = .004 + .27*(1.0-uForm.z);
+    return .79*merge(merge(a,b,radius),c,radius);
+}
+
+float ring(vec3 p, vec3 axis, float radius, float thickness) {
+    float h = dot(p,axis);
+    return length(vec2(length(p-axis*h)-radius,h))-thickness;
+}
+
+// Two tilted meridians round a droplet. The inner and outer circles are
+// separated in space so their edges move past each other as the viewer turns.
+float armillary(vec3 p) {
+    float a = ring(p, vec3(.353, .312, .882), .816, .108);
+    float b = ring(p, vec3(-.836, .281, .471), .551, .092);
+    float radius = .004 + .27*(1.0-uForm.w);
+    return .87*merge(merge(a,b,radius),length(p)-.303,radius);
+}
+
+// A far-away lobe should pull gently on the glass. Limiting the exterior
+// distance prevents the opposite side of a bend from cutting through it.
+float influence(float d, float weight) {
+    return weight * d / (1.0 + 7.0*(1.0-weight)*max(d,0.0));
+}
+
+float field(vec3 p) {
+    // Evaluate only the contributing volumes. A small pressure term keeps
+    // the liquid connected while apertures open and individual lobes divide.
+    float d = 0.0;
+    if (uForm.x > 0.0) d += influence(trefoil(p), uForm.x);
+    if (uForm.y > 0.0) d += influence(ribbon(p), uForm.y);
+    if (uForm.z > 0.0) d += influence(cairn(p), uForm.z);
+    if (uForm.w > 0.0) d += influence(armillary(p), uForm.w);
+    float tide = dot(p.xy, uFlow)*(1.0 - 2.1*p.z*p.z) + p.z*dot(p.xy,uFlow.yx);
+    d -= (1.0-uForm.x)*(.013+.014*uEnergy)*tide;
+    float melt = clamp(2.0*(1.0-dot(uForm,uForm)),0.0,1.0);
+    // Round the joining surface so the narrow channels between the source
+    // and destination close into droplets without a visible second shell.
+    float core = .76*(length(p)-.695);
+    return mix(d - .046*melt, core, .59*melt*melt);
 }
 
 vec3 surfaceNormal(vec3 p) {
@@ -88,17 +178,27 @@ const float eyeDepth = 5.4;
 const float halfView = 1.035;
 const float water = 1.333;
 
+vec3 environment(vec2 uv, vec2 scale) {
+    vec3 current = texture(uSky,uv).rgb;
+    if (uBlend < 1.0) {
+        vec2 old = .5 + (uv-.5)*scale;
+        old = 1.0-abs(mod(old,2.0)-1.0);
+        current = mix(texture(uOldSky,old).rgb,current,uBlend);
+    }
+    return current;
+}
+
 vec3 sceneAt(vec2 pixel) {
     // Mirror just the off-photo samples to avoid smearing the last texel.
     vec2 uv = 1.0 - abs(mod(pixel/uImageSize,2.0)-1.0);
-    return texture(uSky,uv).rgb;
+    return environment(uv, uOldScale);
 }
 
 // Only highlights/reflections see the surrounding environment. Transmission
 // below uses the actual exit position and the distance to the backdrop.
 vec3 reflectedSky(vec3 dir) {
     vec2 uv = vec2(.5 + .49*dir.x, .52 - .46*dir.y);
-    return texture(uSky,uv).rgb;
+    return environment(uv, vec2(1.0));
 }
 
 vec3 landscape(vec3 exitPoint, vec3 direction, vec3 incident, vec2 pixel) {
