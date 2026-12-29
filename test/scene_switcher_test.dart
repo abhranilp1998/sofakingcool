@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, PointerScrollEvent, PointerScrollInertiaCancelEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -23,7 +24,7 @@ Scene sample(Landscape value) {
   final recording = ui.PictureRecorder();
   Canvas(recording).drawColor(Color(value.shadow), BlendMode.src);
   final picture = recording.endRecording();
-  final image = picture.toImageSync(12, 8);
+  final image = picture.toImageSync(value == Landscape.lake ? 12 : 16, 8);
   picture.dispose();
   return Scene(image, null, null, landscape: value);
 }
@@ -46,6 +47,11 @@ Future<void> open(
   );
   await advance(tester, 150);
 }
+
+Map<String, double> faces(WidgetTester tester) => {
+  for (final text in tester.widgetList<Text>(find.text('Abhranil Paul')))
+    text.style!.fontFamily!: text.style!.color!.a,
+};
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -140,10 +146,7 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await open(tester, size: size);
-      final copy = find.byKey(const ValueKey('profile-copy'));
-      double opacity() => tester.widget<Opacity>(copy).opacity;
       final title = find.text('Abhranil Paul');
-      String? family() => tester.widget<Text>(title).style!.fontFamily;
       final controls = tester.getRect(find.text('View projects'));
       final panel = tester.getRect(find.byType(Glass));
       final sculpture = tester.getRect(find.byType(Knot));
@@ -151,15 +154,15 @@ void main() {
       for (final scene in Landscape.values) {
         await tester.tap(find.byTooltip('Next scene'));
         await advance(tester, 450);
-        expect(family(), scene.display);
-        expect(opacity(), inExclusiveRange(0, 1));
+        expect(faces(tester)[scene.display], greaterThan(.9));
         await advance(tester, 100);
-        expect(opacity(), lessThan(.02));
+        final blend = faces(tester);
+        expect(blend[scene.display], closeTo(.5, .02));
+        expect(blend[scene.step(1).display], closeTo(.5, .02));
         await advance(tester, 100);
-        expect(family(), scene.step(1).display);
-        expect(opacity(), inExclusiveRange(0, 1));
+        expect(faces(tester)[scene.step(1).display], greaterThan(.9));
         await advance(tester, 500);
-        expect(opacity(), 1);
+        expect(faces(tester), {scene.step(1).display: 1.0});
         expect(tester.getRect(find.byType(Glass)), panel);
         expect(tester.getRect(find.byType(Knot)), sculpture);
         expect(tester.getRect(find.text('View projects')), controls);
@@ -173,29 +176,76 @@ void main() {
     tester,
   ) async {
     await open(tester);
-    final copy = find.byKey(const ValueKey('profile-copy'));
-    double opacity() => tester.widget<Opacity>(copy).opacity;
-    final title = find.text('Abhranil Paul');
-    String? family() => tester.widget<Text>(title).style!.fontFamily;
-    Color color() => Theme.of(tester.element(title)).colorScheme.primary;
+    Color color() =>
+        Theme.of(tester.element(find.byType(Glass))).colorScheme.primary;
     await tester.tap(find.byTooltip('Next scene'));
     await advance(tester, 600);
-    final ink = opacity();
-    final face = family();
+    final before = faces(tester);
+    expect(before, hasLength(2));
     final accent = color();
-    expect(ink, inExclusiveRange(0, 1));
     await tester.tap(find.byTooltip('Next scene'));
     await tester.pump();
     await tester.pump();
-    expect(opacity(), closeTo(ink, .001));
-    expect(family(), face);
+    expect(faces(tester), before);
     expect(color(), accent);
-    await advance(tester, 1150);
-    expect(opacity(), 1);
-    expect(family(), Landscape.canyon.display);
+    await advance(tester, 150);
+    expect(
+      faces(tester),
+      hasLength(1),
+      reason: 'Do not hold a double exposure after a second swipe.',
+    );
+    await advance(tester, 1000);
+    expect(faces(tester), {Landscape.canyon.display: 1.0});
     expect(color(), Color(Landscape.canyon.ice));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'A stalled frame cannot jump through the morph or blank the title',
+    (tester) async {
+      await open(tester);
+      await tester.tap(find.byTooltip('Next scene'));
+      await advance(tester, 400);
+      final before = renderedKnot(tester).form!.ribbon;
+      await tester.pump(const Duration(milliseconds: 320));
+      final after = renderedKnot(tester).form!.ribbon;
+      expect(after - before, inExclusiveRange(0, .08));
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(Duration(milliseconds: i == 2 ? 850 : 50));
+        expect(faces(tester).values.reduce((a, b) => a + b), closeTo(1, .0001));
+      }
+      expect(faces(tester), {Landscape.aurora.display: 1.0});
+    },
+  );
+
+  testWidgets(
+    'Changing the system motion preference finishes an active morph',
+    (tester) async {
+      Future<void> render(bool reduce) => tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: const Size(800, 600),
+              disableAnimations: reduce,
+            ),
+            child: Profile(load: load),
+          ),
+        ),
+      );
+      await render(false);
+      await advance(tester, 200);
+      await tester.tap(find.byTooltip('Next scene'));
+      await advance(tester, 350);
+      expect(renderedKnot(tester).form!.ribbon, inExclusiveRange(0, 1));
+      await render(true);
+      expect(renderedKnot(tester).form, same(Sculpture.forms[1]));
+      await render(false);
+      await advance(tester, 50);
+      expect(renderedKnot(tester).form, same(Sculpture.forms[1]));
+      expect(faces(tester), {Landscape.aurora.display: 1.0});
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('Resizing during hover keeps the glass and sculpture mounted', (
     tester,
@@ -456,11 +506,162 @@ void main() {
     expect(await ScenePreference.read(), Landscape.aurora);
   });
 
+  testWidgets('Wheel stays local to the dial on a scrollable phone', (
+    tester,
+  ) async {
+    const size = Size(320, 490);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = size;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await open(tester, size: size, reduce: true);
+    final dial = find.byType(SceneSwitcher);
+    final page = tester.widget<SceneSwitcher>(dial).scroll;
+    expect(page.position.maxScrollExtent, greaterThan(0));
+    Future<void> send(Offset at) async {
+      await tester.sendEventToBinding(
+        PointerScrollEvent(position: at, scrollDelta: const Offset(0, 80)),
+      );
+      await advance(tester, 200);
+    }
+
+    await send(tester.getCenter(dial));
+    expect(page.offset, 0);
+    expect(await ScenePreference.read(), Landscape.aurora);
+    await send(const Offset(25, 345));
+    expect(page.offset, greaterThan(0));
+    expect(await ScenePreference.read(), Landscape.aurora);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Wheel accumulates a flick once, absorbs momentum and accepts reversal',
+    (tester) async {
+      await open(tester);
+      final dial = find.byType(SceneSwitcher);
+      final center = tester.getCenter(dial);
+      Landscape current() => tester.widget<SceneSwitcher>(dial).selection;
+      Future<void> wheel(double y, int ms, {double x = 0, Offset? at}) async {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            timeStamp: Duration(milliseconds: ms),
+            position: at ?? center,
+            scrollDelta: Offset(x, y),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await wheel(90, 10, at: const Offset(56, 54));
+      await wheel(7, 30);
+      await wheel(13, 44);
+      expect(current(), Landscape.lake);
+      await wheel(23, 60);
+      expect(current(), Landscape.aurora);
+      for (final (i, delta) in [
+        88.0,
+        70.0,
+        42.0,
+        32.0,
+        19.0,
+        11.0,
+        5.0,
+        2.0,
+      ].indexed) {
+        await wheel(delta, 75 + i * 14);
+        expect(current(), Landscape.aurora);
+      }
+      await wheel(0, 195, x: -42);
+      expect(current(), Landscape.lake);
+      await wheel(-100, 400);
+      expect(current(), Landscape.harbour);
+      await wheel(-100, 490);
+      expect(current(), Landscape.canyon);
+      await tester.sendEventToBinding(
+        PointerScrollInertiaCancelEvent(position: center),
+      );
+      await wheel(-100, 500);
+      expect(current(), Landscape.aurora);
+      await advance(tester, 1200);
+      expect(await ScenePreference.read(), Landscape.aurora);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Hover and selection share a pending photo request', (
+    tester,
+  ) async {
+    final pending = Completer<Scene>();
+    var count = 0;
+    await open(
+      tester,
+      loader: ({required landscape}) {
+        if (landscape == Landscape.canyon) {
+          count++;
+          return pending.future;
+        }
+        return load(landscape: landscape);
+      },
+    );
+    final stop = find.bySemanticsLabel('Switch to Canyon');
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(stop));
+    await advance(tester, 200);
+    expect(count, 1);
+    expect(await ScenePreference.read(), Landscape.lake);
+    await tester.tap(stop);
+    await advance(tester, 250);
+    expect(count, 1);
+    expect(renderedKnot(tester).form, same(Sculpture.forms[0]));
+    pending.complete(sample(Landscape.canyon));
+    await advance(tester, 1200);
+    expect(await ScenePreference.read(), Landscape.canyon);
+    expect(renderedKnot(tester).form, same(Sculpture.forms[2]));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Returning to a pending landscape shares the decode and wins the race',
+    (tester) async {
+      final b = Completer<Scene>();
+      final c = Completer<Scene>();
+      int loads = 0;
+      await open(
+        tester,
+        loader: ({required landscape}) {
+          if (landscape == Landscape.aurora) {
+            loads++;
+            return b.future;
+          }
+          if (landscape == Landscape.canyon) return c.future;
+          return load(landscape: landscape);
+        },
+      );
+      for (final action in ['Next scene', 'Next scene', 'Previous scene']) {
+        await tester.tap(find.byTooltip(action));
+        await advance(tester, 50);
+      }
+      expect(loads, 1);
+      b.complete(sample(Landscape.aurora));
+      await advance(tester, 500);
+      c.complete(sample(Landscape.canyon));
+      await advance(tester, 800);
+      expect(await ScenePreference.read(), Landscape.aurora);
+      expect(renderedKnot(tester).form, same(Sculpture.forms[1]));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('A second swipe starts at the current volume', (tester) async {
     await open(tester);
     await tester.tap(find.byTooltip('Next scene'));
     await advance(tester, 550);
     final half = renderedKnot(tester).form!;
+    final before = renderedKnot(tester).projection!;
+    expect(before.scales[0].dx, greaterThan(1));
+    expect(before.scales[1].dx, lessThan(1));
     expect(half.knot, closeTo(.5, .05));
     expect(half.ribbon, closeTo(.5, .05));
     expect(half.stones, 0);
@@ -468,6 +669,12 @@ void main() {
     await tester.tap(find.byTooltip('Next scene'));
     await advance(tester, 50);
     final restart = renderedKnot(tester).form!;
+    final after = renderedKnot(tester).projection!;
+    expect(after.bounds.width, closeTo(before.bounds.width, 1.5));
+    expect(after.shore, closeTo(before.shore, .002));
+    for (var i = 0; i < 2; i++) {
+      expect(after.scales[i].dx, closeTo(before.scales[i].dx, .002));
+    }
     expect(restart.knot, closeTo(half.knot, .05));
     expect(restart.ribbon, closeTo(half.ribbon, .05));
     final layers = tester.widget<Glass>(find.byType(Glass)).layers;
@@ -566,7 +773,7 @@ void main() {
           .singleWhere((p) => p.pass == WaterPass.reflection);
       final glass = renderedKnot(tester);
       expect(reflection.form, same(glass.form));
-      expect(reflection.blend, glass.blend);
+      expect(reflection.projection, glass.projection);
       expect(reflection.scene.frame.value!.orbit, glass.orbit);
     }
     expect(tester.takeException(), isNull);

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import 'knot.dart';
 import 'landscape.dart';
+import 'sculpture.dart';
 
 class Scene {
   Scene(
@@ -20,14 +21,60 @@ class Scene {
     this.lens,
     this.landscape = Landscape.lake,
   }) {
-    samplePrevious(null);
+    sampleLandscapes(const {});
   }
 
-  // A second environment sampler lets both paths through the changing
-  // geometry see the same transition as the background, even at the rim.
-  void samplePrevious(Scene? previous) {
-    knot?.setImageSampler(1, previous?.image ?? image);
-    mirror?.setImageSampler(1, previous?.image ?? image);
+  // Keep the shader slot of each landscape stable. During an interrupted
+  // transition the sculpture can contain parts of three or four landscapes.
+  void sampleLandscapes(Map<Landscape, Scene> loaded) {
+    for (final value in Landscape.values) {
+      final texture = loaded[value]?.image ?? image;
+      knot?.setImageSampler(value.index, texture);
+      mirror?.setImageSampler(value.index, texture);
+    }
+  }
+
+  // A single camera and waterline follow the visible mixture. Each sampler
+  // then maps back to its own centered BoxFit.cover crop.
+  KnotProjection project(
+    Size viewport,
+    List<SceneLayer> layers,
+    Sculpture form,
+  ) {
+    if (layers.isEmpty) {
+      return (
+        bounds: imageBounds(viewport),
+        shore: landscape.shore,
+        scales: const <Offset>[],
+      );
+    }
+    final weights = form.weights;
+    final crops = List<Rect?>.filled(weights.length, null);
+    double width = 0, height = 0, horizon = 0;
+    for (final layer in layers) {
+      final value = layer.scene.landscape;
+      final crop = layer.scene.imageBounds(viewport);
+      crops[value.index] = crop;
+      final weight = weights[value.index];
+      width += weight * crop.width;
+      height += weight * crop.height;
+      horizon += weight * (crop.top + crop.height * value.shore);
+    }
+    final bounds = Rect.fromCenter(
+      center: viewport.center(Offset.zero),
+      width: width,
+      height: height,
+    );
+    return (
+      bounds: bounds,
+      shore: (horizon - bounds.top) / height,
+      scales: [
+        for (final crop in crops)
+          crop == null
+              ? const Offset(1, 1)
+              : Offset(width / crop.width, height / crop.height),
+      ],
+    );
   }
 
   final Landscape landscape;
@@ -125,7 +172,8 @@ class GlassLens extends StatelessWidget {
     final viewport = MediaQuery.sizeOf(context);
     Offset origin() =>
         (context.findRenderObject()! as RenderBox).localToGlobal(Offset.zero);
-    Widget lens(Scene? layer) => CustomPaint(
+    Widget lens(Scene? layer, double opacity) => CustomPaint(
+      key: ObjectKey(layer),
       painter: _Pane(
         layer,
         viewport,
@@ -137,6 +185,7 @@ class GlassLens extends StatelessWidget {
         origin,
         scroll,
         lens: true,
+        opacity: opacity,
       ),
     );
     return RepaintBoundary(
@@ -157,15 +206,12 @@ typedef SceneLayer = ({Scene scene, double opacity});
 Widget _blendGlass(
   Scene? scene,
   List<SceneLayer> layers,
-  Widget Function(Scene?) paint,
+  Widget Function(Scene?, double) paint,
 ) {
-  if (layers.isEmpty) return paint(scene);
+  if (layers.isEmpty) return paint(scene, 1);
   return Stack(
     fit: StackFit.expand,
-    children: [
-      for (final layer in layers)
-        Opacity(opacity: layer.opacity, child: paint(layer.scene)),
-    ],
+    children: [for (final layer in layers) paint(layer.scene, layer.opacity)],
   );
 }
 
@@ -400,7 +446,8 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
         final ax = -tilt.dy * .052 - lean.dy * .075;
         final ay = tilt.dx * .062 + lean.dx * .065;
         final shift = Offset(tilt.dx * 5, tilt.dy * 3 - power * 4);
-        Widget pane(Scene? scene) => CustomPaint(
+        Widget pane(Scene? scene, double opacity) => CustomPaint(
+          key: ObjectKey(scene),
           painter: _Pane(
             scene,
             viewport,
@@ -411,6 +458,7 @@ class _GlassState extends State<Glass> with SingleTickerProviderStateMixin {
             waves,
             () => _origin() + shift,
             widget.scroll,
+            opacity: opacity,
           ),
         );
         return Transform(
@@ -470,8 +518,10 @@ class _Pane extends CustomPainter {
     this.origin,
     ScrollController scroll, {
     this.lens = false,
+    required this.opacity,
   }) : super(repaint: Listenable.merge([scroll, if (!lens) scene?.frame]));
   final bool lens;
+  final double opacity;
   final Scene? scene;
   final Size viewport;
   final double radius;
@@ -489,12 +539,16 @@ class _Pane extends CustomPainter {
         Offset.zero & size,
         Radius.circular(radius),
       );
-      canvas.drawRRect(rect, Paint()..color = const Color(0xDF172854));
+      canvas.drawRRect(
+        rect,
+        Paint()
+          ..color = const Color(0xDF172854).withValues(alpha: .875 * opacity),
+      );
       canvas.drawRRect(
         rect,
         Paint()
           ..style = PaintingStyle.stroke
-          ..color = Colors.white60,
+          ..color = Colors.white60.withValues(alpha: .6 * opacity),
       );
       return;
     }
@@ -530,6 +584,7 @@ class _Pane extends CustomPainter {
       scene!.landscape.index.toDouble(),
       scene!.frame.value?.time ?? 0.0,
       lens ? 1.0 : 0.0,
+      opacity,
     ];
     for (var i = 0; i < params.length; i++) {
       shader.setFloat(i, params[i]);
@@ -539,6 +594,7 @@ class _Pane extends CustomPainter {
 
   @override
   bool shouldRepaint(_Pane old) =>
+      opacity != old.opacity ||
       scene != old.scene ||
       viewport != old.viewport ||
       power != old.power ||

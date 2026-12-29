@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sofakingcool/glass.dart';
 import 'package:sofakingcool/knot.dart';
+import 'package:sofakingcool/landscape.dart';
 import 'package:sofakingcool/sculpture.dart';
 
 import 'motion_helpers.dart';
@@ -178,6 +179,7 @@ void main() {
     double yaw = 0,
     double phase = 0,
     Rect? imageBounds,
+    bool mirror = false,
     Offset origin = Offset.zero,
   }) async {
     final recorder = ui.PictureRecorder();
@@ -188,8 +190,12 @@ void main() {
       light: Offset.zero,
       pixelRatio: 1,
       phase: phase,
-      imageBounds: imageBounds,
+      projection: imageBounds == null
+          ? null
+          : (bounds: imageBounds, shore: 0.0, scales: const <Offset>[]),
       origin: () => origin,
+      mirrorBase: mirror ? .85 : 0,
+      mirrorScale: mirror ? .3 : 0,
     );
     painter.paint(Canvas(recorder), const Size.square(sidePixels * 1.0));
     final picture = recorder.endRecording();
@@ -199,6 +205,83 @@ void main() {
     picture.dispose();
     return bytes;
   }
+
+  testWidgets(
+    'Glass and mirror sample all four photos with the current weights',
+    (tester) async {
+      await tester.runAsync(() async {
+        final program = await ui.FragmentProgram.fromAsset('shaders/knot.frag');
+        Future<Scene> solid(int argb, Landscape landscape) async {
+          final recorder = ui.PictureRecorder();
+          Canvas(recorder).drawColor(Color(argb), BlendMode.src);
+          final picture = recorder.endRecording();
+          final image = await picture.toImage(128, 128);
+          picture.dispose();
+          return Scene(
+            image,
+            null,
+            program.fragmentShader(),
+            mirror: program.fragmentShader(),
+            landscape: landscape,
+          );
+        }
+
+        // RGB primaries and gray at unequal weights. The equivalent pre-blended
+        // photograph should produce the same pixels through both ray paths.
+        const form = Sculpture(.125, .375, .25, .25);
+        final photos = <Landscape, Scene>{
+          for (final item in Landscape.values)
+            item: await solid(
+              const [
+                0xff800000,
+                0xff008000,
+                0xff000080,
+                0xff808080,
+              ][item.index],
+              item,
+            ),
+        };
+        final expected = await solid(0xff305040, Landscape.lake);
+        try {
+          final selected = photos[Landscape.harbour]!..sampleLandscapes(photos);
+          for (final mirror in [false, true]) {
+            Future<ByteData> render(Scene scene) => renderKnot(
+              mirror ? scene.mirror : scene.knot,
+              form: form,
+              mirror: mirror,
+              imageBounds: const Rect.fromLTWH(0, 0, 128, 128),
+            );
+            final reference = await render(expected);
+            final actual = await render(selected);
+            var covered = 0;
+            var mismatched = 0;
+            for (var i = 0; i < actual.lengthInBytes; i += 4) {
+              if (actual.getUint8(i + 3) < 40) continue;
+              covered++;
+              for (var c = 0; c < 3; c++) {
+                if ((actual.getUint8(i + c) - reference.getUint8(i + c)).abs() >
+                    2) {
+                  mismatched++;
+                }
+              }
+            }
+            expect(covered, greaterThan(1000));
+            expect(
+              mismatched,
+              lessThan(covered * .01),
+              reason: 'mirror=$mirror',
+            );
+          }
+        } finally {
+          expected.dispose();
+          for (final scene in photos.values) {
+            scene.dispose();
+          }
+        }
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'Transmission follows the viewport and bends across a sharp boundary',

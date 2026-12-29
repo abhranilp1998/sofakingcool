@@ -22,9 +22,9 @@ class WaterPainter extends CustomPainter {
     this.layers = const [],
     this.motion = true,
     this.ink = 1,
+    this.opacity = 1,
     this.pass = WaterPass.all,
-    this.previous,
-    this.blend = 1,
+    this.projection,
     this.form,
   }) : super(repaint: Listenable.merge([scene.frame, card, scroll]));
   final CardReflection? card;
@@ -32,10 +32,10 @@ class WaterPainter extends CustomPainter {
   final List<SceneLayer> layers;
   final bool motion;
   final double ink;
+  final double opacity;
   final Scene scene;
   final WaterPass pass;
-  final Scene? previous;
-  final double blend;
+  final KnotProjection? projection;
   final Sculpture? form;
   final ValueListenable<Offset?> pointer;
   final double Function()? panelBottom;
@@ -44,14 +44,36 @@ class WaterPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final frame = scene.frame.value;
     final shader = scene.water;
-    if (frame == null && card == null) return;
+    if (pass != WaterPass.surface && frame == null && card == null) return;
     final photo = scene.imageBounds(size);
-    final oldPhoto = previous?.imageBounds(size);
-    var shore = photo.top + scene.landscape.shore * photo.height;
-    if (oldPhoto != null) {
-      final oldShore =
-          oldPhoto.top + previous!.landscape.shore * oldPhoto.height;
-      shore = oldShore + (shore - oldShore) * blend;
+    final camera =
+        projection ??
+        (bounds: photo, shore: scene.landscape.shore, scales: const <Offset>[]);
+    final shore = camera.bounds.top + camera.shore * camera.bounds.height;
+    if (pass == WaterPass.surface) {
+      // The sky and water are disjoint, so each pixel gets its alpha once.
+      // Show the whole photograph before the first animated pose arrives.
+      canvas.save();
+      if (frame != null && shader != null) {
+        canvas.clipRect(
+          Rect.fromLTWH(0, 0, size.width, math.max(0, shore)),
+          doAntiAlias: false,
+        );
+      }
+      canvas.drawImageRect(
+        scene.image,
+        Rect.fromLTWH(
+          0,
+          0,
+          scene.image.width.toDouble(),
+          scene.image.height.toDouble(),
+        ),
+        photo,
+        Paint()
+          ..filterQuality = FilterQuality.medium
+          ..color = Colors.white.withValues(alpha: opacity),
+      );
+      canvas.restore();
     }
     if (shore >= size.height) return;
     final water = Rect.fromLTRB(0, math.max(0, shore), size.width, size.height);
@@ -68,7 +90,13 @@ class WaterPainter extends CustomPainter {
         ..setFloat(7, cursor.dx)
         ..setFloat(8, cursor.dy)
         ..setFloat(9, frame.energy);
-      canvas.drawRect(water, Paint()..shader = shader);
+      shader.setFloat(10, opacity);
+      canvas.drawRect(
+        water,
+        Paint()
+          ..isAntiAlias = false
+          ..shader = shader,
+      );
     }
     if (pass == WaterPass.surface) return;
     final plane = card?.geometry(size, shore);
@@ -114,19 +142,16 @@ class WaterPainter extends CustomPainter {
     canvas.scale(1, -squash);
     KnotPainter(
       shader: mirror,
-      imageBounds: photo,
+      projection: camera,
       origin: () => box.topLeft,
       orbit: frame.orbit,
       light: frame.light,
       pixelRatio: frame.pixelRatio,
       time: frame.time,
-      shore: (shore - photo.top) / photo.height,
       form: form,
-      blend: blend,
-      oldBounds: oldPhoto,
       phase: frame.phase,
       energy: frame.energy,
-      mirrorBase: (base - photo.top) / photo.height,
+      mirrorBase: (base - camera.bounds.top) / camera.bounds.height,
       mirrorScale: squash,
       sceneIndex: scene.landscape.index,
     ).paint(canvas, box.size);
@@ -138,13 +163,13 @@ class WaterPainter extends CustomPainter {
       card != old.card ||
       layers != old.layers ||
       ink != old.ink ||
+      opacity != old.opacity ||
       motion != old.motion ||
       scroll != old.scroll ||
       scene != old.scene ||
       pass != old.pass ||
-      previous != old.previous ||
+      projection != old.projection ||
       form != old.form ||
-      blend != old.blend ||
       pointer != old.pointer ||
       panelBottom != old.panelBottom;
 }

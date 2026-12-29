@@ -51,6 +51,7 @@ void main() {
     ) async {
       await mount(tester, size);
       expect(tester.takeException(), isNull);
+      expect(find.byType(Link), findsNothing);
       final button = find.text('View projects');
       await tester.ensureVisible(button);
       await advance(tester, 450);
@@ -78,9 +79,13 @@ void main() {
 
   testWidgets('Text at 200 percent remains scrollable', (tester) async {
     await mount(tester, const Size(320, 568), scale: 2);
-    await tester.ensureVisible(find.text('GitHub'));
+    await tester.ensureVisible(find.text('View projects'));
     await advance(tester, 450);
-    expect(find.text('GitHub').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('View projects'));
+    await advance(tester, 450);
+    await tester.ensureVisible(find.textContaining('GitHub profile'));
+    await advance(tester, 450);
+    expect(find.textContaining('GitHub profile').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -196,7 +201,7 @@ void main() {
           find.text('CREATIVE DEVELOPER'),
           find.textContaining('I build apps').first,
           find.text('View projects'),
-          find.text('GitHub'),
+          find.byKey(const ValueKey('project-covers')),
         ])
           finder: tester.getCenter(finder),
       };
@@ -235,6 +240,37 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final reduce in [false, true]) {
+    testWidgets(
+      'Project covers share a stable hit area, reduced motion=$reduce',
+      (tester) async {
+        await mount(tester, const Size(1131, 1249), reduce: reduce);
+        final fan = find.byKey(const ValueKey('project-covers'));
+        final tiles = find.descendant(
+          of: fan,
+          matching: find.byType(Positioned),
+        );
+        expect(tiles, findsNWidgets(3));
+        double span() =>
+            tester.widget<Positioned>(tiles.last).left! -
+            tester.widget<Positioned>(tiles.first).left!;
+        final closed = span();
+        final bounds = tester.getSize(fan);
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: Offset.zero);
+        addTearDown(mouse.removePointer);
+        await mouse.moveTo(tester.getCenter(fan));
+        await advance(tester, 450);
+        expect(tester.getSize(fan), bounds);
+        expect(span(), reduce ? equals(closed) : greaterThan(closed));
+        await tester.tap(fan);
+        await advance(tester, 450);
+        expect(find.text('Selected projects'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('Projects fades and lifts as one sheet on open and close', (
     tester,

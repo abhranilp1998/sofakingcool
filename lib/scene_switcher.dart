@@ -1,6 +1,7 @@
+import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -49,6 +50,7 @@ class SceneSwitcher extends StatefulWidget {
     super.key,
     required this.dial,
     required this.selection,
+    required this.previewScene,
     required this.scene,
     required this.layers,
     required this.onStep,
@@ -58,6 +60,7 @@ class SceneSwitcher extends StatefulWidget {
 
   final SceneDial dial;
   final Landscape selection;
+  final Future<Scene> Function(Landscape) previewScene;
   final Scene? scene;
   final List<SceneLayer> layers;
   final ValueChanged<int> onStep;
@@ -71,10 +74,78 @@ class SceneSwitcher extends StatefulWidget {
 class _SceneSwitcherState extends State<SceneSwitcher> {
   Offset _drag = Offset.zero;
   Landscape? _preview;
+  Scene? _thumbnail;
+
+  Future<void> _showPreview(Landscape value) async {
+    setState(() {
+      _preview = value;
+      _thumbnail = null;
+    });
+    if (value == widget.selection) return;
+    try {
+      final scene = await widget.previewScene(value);
+      if (mounted && _preview == value) setState(() => _thumbnail = scene);
+    } catch (_) {
+      // Keep the old image. Selecting the stop retries with visible feedback.
+    }
+  }
+
+  late double _position = widget.selection.index.toDouble();
+  double _pull = 0;
+  final _wheel = _WheelGesture();
+  Timer? _rest;
+
+  void _releaseWheel() {
+    _rest?.cancel();
+    _wheel.reset();
+    if (_pull != 0) setState(() => _pull = 0);
+  }
+
+  void _signal(PointerSignalEvent event) {
+    if (event is PointerScrollInertiaCancelEvent) {
+      _releaseWheel();
+      return;
+    }
+    if (event is! PointerScrollEvent ||
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed) {
+      return;
+    }
+    final delta = event.scrollDelta;
+    final amount = delta.dy.abs() >= delta.dx.abs() ? delta.dy : delta.dx;
+    if (!amount.isFinite || amount == 0) return;
+    // Win the signal only within the dial. The outer scroll view handles
+    // everything else, including a short screen or larger accessibility text.
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      if (!mounted) return;
+      final step = _wheel.add(amount, event.timeStamp);
+      _rest?.cancel();
+      _rest = Timer(const Duration(milliseconds: 170), _releaseWheel);
+      final pull = widget.motion ? _wheel.pull : 0.0;
+      if (_pull != pull || _preview != null) {
+        setState(() {
+          _preview = null;
+          _pull = pull;
+        });
+      }
+      if (step != 0) widget.onStep(step);
+    });
+  }
+
+  @override
+  void dispose() {
+    _rest?.cancel();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(SceneSwitcher oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final delta = widget.selection.index - oldWidget.selection.index;
+    // Let the ring run off one end and reappear at the other on wrap.
+    _position += delta.abs() == Landscape.values.length - 1
+        ? -delta.sign
+        : delta;
     if (widget.selection != oldWidget.selection ||
         widget.dial != oldWidget.dial) {
       _preview = null;
@@ -128,8 +199,10 @@ class _SceneSwitcherState extends State<SceneSwitcher> {
         label: 'Switch to ${value.title}',
         child: IconButton(
           onHover: (hovered) {
-            if (hovered || _preview == value) {
-              setState(() => _preview = hovered ? value : null);
+            if (hovered) {
+              unawaited(_showPreview(value));
+            } else if (_preview == value) {
+              setState(() => _preview = null);
             }
           },
           onPressed: () {
@@ -241,7 +314,9 @@ class _SceneSwitcherState extends State<SceneSwitcher> {
                       key: ValueKey(face),
                       landscape: face,
                       preview: face != current,
-                      scene: widget.scene,
+                      scene: face != current
+                          ? _thumbnail ?? widget.scene
+                          : widget.scene,
                       large: dial == SceneDial.side,
                       motion: widget.motion,
                     ),
@@ -272,34 +347,42 @@ class _SceneSwitcherState extends State<SceneSwitcher> {
         ])
           SingleActivator(key): () => widget.onStep(1),
       },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        dragStartBehavior: DragStartBehavior.down,
-        onPanStart: (_) => _drag = Offset.zero,
-        onPanUpdate: (event) => _drag += event.delta,
-        onPanEnd: _endDrag,
-        child: SizedBox.fromSize(
-          size: dial.size,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Positioned.fill(
-                child: TweenAnimationBuilder<double>(
-                  tween: Tween(end: widget.selection.index.toDouble()),
-                  duration: widget.motion
-                      ? const Duration(milliseconds: 520)
-                      : Duration.zero,
-                  curve: Curves.easeInOutCubic,
-                  builder: (context, index, _) => CustomPaint(
-                    painter: _Orbit(dial, index, Color(widget.selection.glint)),
+      child: Listener(
+        onPointerSignal: _signal,
+        onPointerDown: (_) => _releaseWheel(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          dragStartBehavior: DragStartBehavior.down,
+          onPanStart: (_) => _drag = Offset.zero,
+          onPanUpdate: (event) => _drag += event.delta,
+          onPanEnd: _endDrag,
+          child: SizedBox.fromSize(
+            size: dial.size,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned.fill(
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(end: _position + _pull),
+                    duration: widget.motion
+                        ? Duration(milliseconds: _pull == 0 ? 420 : 100)
+                        : Duration.zero,
+                    curve: Curves.easeOutCubic,
+                    builder: (context, index, _) => CustomPaint(
+                      painter: _Orbit(
+                        dial,
+                        index,
+                        Color(widget.selection.glint),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              _lens(),
-              _arrow(-1),
-              for (final value in Landscape.values) _stop(value),
-              _arrow(1),
-            ],
+                _lens(),
+                _arrow(-1),
+                for (final value in Landscape.values) _stop(value),
+                _arrow(1),
+              ],
+            ),
           ),
         ),
       ),
@@ -307,8 +390,8 @@ class _SceneSwitcherState extends State<SceneSwitcher> {
   }
 }
 
-/// A hover only decodes a thumbnail. It never starts a scene transition or
-/// writes to preferences. The selected landscape always reuses its sampler.
+/// Preview and selection share one photo request. Keep the previous image
+/// under the new label until the next image is ready, even on a slow link.
 class _DialFace extends StatelessWidget {
   const _DialFace({
     super.key,
@@ -331,14 +414,7 @@ class _DialFace extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        if (preview)
-          Image.asset(
-            'assets/${landscape.asset}.png',
-            cacheWidth: 256,
-            fit: BoxFit.cover,
-            errorBuilder: (_, _, _) => ColoredBox(color: ink),
-          )
-        else if (scene != null)
+        if (scene != null)
           RawImage(
             image: scene!.image,
             fit: BoxFit.cover,
@@ -362,38 +438,35 @@ class _DialFace extends StatelessWidget {
           ),
         ),
         if (pending && motion)
-          const Center(
-            child: SizedBox.square(
-              dimension: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 1.6,
-                color: Colors.white,
-              ),
+          const Padding(
+            padding: EdgeInsets.all(2),
+            child: CircularProgressIndicator(
+              strokeWidth: 1.4,
+              color: Colors.white70,
             ),
-          )
-        else
-          Align(
-            alignment: const Alignment(0, .38),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  landscape.title,
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontFamily: landscape.display,
-                    fontWeight: landscape.weight,
-                    fontSize: large ? 17 : 15,
-                    letterSpacing: -.3,
-                    height: 1.15,
-                    shadows: const [Shadow(color: Colors.black, blurRadius: 5)],
-                  ),
+          ),
+        Align(
+          alignment: const Alignment(0, .38),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                landscape.title,
+                maxLines: 1,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontFamily: landscape.display,
+                  fontWeight: landscape.weight,
+                  fontSize: large ? 17 : 15,
+                  letterSpacing: -.3,
+                  height: 1.15,
+                  shadows: const [Shadow(color: Colors.black, blurRadius: 5)],
                 ),
               ),
             ),
           ),
+        ),
       ],
     );
   }
@@ -439,24 +512,72 @@ class _Orbit extends CustomPainter {
         ..strokeWidth = 1
         ..color = Colors.white70,
     );
-    final marker = dial.stop(index);
-    canvas.drawCircle(
-      marker,
-      19,
-      Paint()
-        ..color = accent.withValues(alpha: .48)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
-    );
-    canvas.drawCircle(
-      marker,
-      20,
-      pen
-        ..strokeWidth = 1.5
-        ..color = accent,
-    );
+    void ring(double position, double alpha) {
+      final marker = dial.stop(position);
+      canvas.drawCircle(
+        marker,
+        19,
+        Paint()
+          ..color = accent.withValues(alpha: .48 * alpha)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
+      );
+      canvas.drawCircle(
+        marker,
+        20,
+        pen
+          ..strokeWidth = 1.5
+          ..color = accent.withValues(alpha: alpha),
+      );
+    }
+
+    final at = index % Landscape.values.length;
+    final last = Landscape.values.length - 1.0;
+    if (at <= last) {
+      ring(at, 1);
+    } else {
+      final t = at - last;
+      ring(last + t * .28, 1 - t);
+      ring((t - 1) * .28, t);
+    }
   }
 
   @override
   bool shouldRepaint(_Orbit old) =>
       old.index != index || old.accent != accent || old.dial != dial;
+}
+
+/// Wheel detents and touchpad deltas share the same Flutter signal. Accumulate
+/// small movements, then consume the decaying tail of a flick. A deliberate
+/// reversal or a fresh push can take over before the tail has stopped.
+class _WheelGesture {
+  static const threshold = 36.0;
+  double _distance = 0, _peak = 0, _last = 0;
+  bool _stepped = false;
+  Duration? _time;
+  double get pull => _stepped ? 0 : _distance / threshold * .32;
+
+  void reset() {
+    _distance = _peak = _last = 0;
+    _stepped = false;
+    _time = null;
+  }
+
+  int add(double delta, Duration time) {
+    final gap = _time == null ? 0 : (time - _time!).inMilliseconds;
+    final speed = delta.abs();
+    final reverse = _distance * delta < 0;
+    if (reverse && speed < 2) return 0;
+    final freshPush =
+        _stepped && speed >= 8 && _last < _peak * .45 && speed > _last * 1.8;
+    final notch = gap >= 65 && speed >= threshold && speed >= _last * .95;
+    if (gap >= 170 || reverse || freshPush || notch) reset();
+    _time = time;
+    _last = speed;
+    _peak = math.max(speed, _peak);
+    if (_stepped) return 0;
+    _distance += delta;
+    if (_distance.abs() < threshold) return 0;
+    _stepped = true;
+    return _distance.sign.toInt();
+  }
 }

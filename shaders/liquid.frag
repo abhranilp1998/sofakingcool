@@ -19,6 +19,7 @@ uniform vec4 uWave3;
 uniform vec3 uInk;
 uniform vec3 uWater;
 uniform float uLens;
+uniform float uOpacity;
 uniform sampler2D uScene;
 out vec4 fragColor;
 
@@ -140,4 +141,5 @@ void main() {
     } else {
         fragColor = panel(here, p, normal, inside);
     }
+    fragColor *= uOpacity;
 }

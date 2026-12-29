@@ -1,9 +1,11 @@
 import 'dart:ui' show ImageFilter;
 
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/link.dart';
 
 import 'glass_control.dart';
+import 'project_cover.dart';
 
 WidgetStateProperty<BorderSide> focusBorder(
   BuildContext context,
@@ -33,19 +35,19 @@ const projects = [
     'Kal Route',
     'Compare journeys across Kolkata.',
     'kal-route',
-    Icons.route_rounded,
+    ProjectCover.route,
   ),
   (
     'Moonwake',
     'Draw constellations and hear them play.',
     'moonwake-play',
-    Icons.graphic_eq_rounded,
+    ProjectCover.moonwake,
   ),
   (
     'Orbital Atlas',
     'Explore planets, stars and galaxies.',
     'Planetory',
-    Icons.public_rounded,
+    ProjectCover.atlas,
   ),
 ];
 
@@ -166,7 +168,7 @@ class _Projects extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 22),
-                for (final (name, description, path, icon) in projects)
+                for (final (name, description, path, cover) in projects)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 10),
                     child: Link(
@@ -205,9 +207,14 @@ class _Projects extends StatelessWidget {
                           ),
                           child: Row(
                             children: [
-                              if (!small) ...[
-                                Icon(icon, color: colors.primary, size: 30),
-                                const SizedBox(width: 18),
+                              if (!small ||
+                                  MediaQuery.textScalerOf(context).scale(16) <=
+                                      21) ...[
+                                CustomPaint(
+                                  size: Size.square(small ? 36 : 48),
+                                  painter: CoverArt(cover),
+                                ),
+                                SizedBox(width: small ? 12 : 18),
                               ],
                               Expanded(
                                 child: Column(
@@ -241,8 +248,143 @@ class _Projects extends StatelessWidget {
                       ),
                     ),
                   ),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.center,
+                  child: Link(
+                    uri: Uri.https('github.com', '/abhranilp1998'),
+                    target: LinkTarget.blank,
+                    builder: (context, follow) => TextButton.icon(
+                      onPressed: follow,
+                      icon: const FaIcon(FontAwesomeIcons.github, size: 18),
+                      label: const Text('GitHub profile  ↗'),
+                      style: ButtonStyle(
+                        minimumSize: const WidgetStatePropertyAll(Size(0, 48)),
+                        side: focusBorder(
+                          context,
+                          Colors.transparent,
+                          highlight: false,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One focus stop and one hit area. The three covers spread inside that area
+/// so the pointer can cross a moving edge without retriggering the animation.
+class ProjectLauncher extends StatefulWidget {
+  const ProjectLauncher({super.key, required this.motion});
+  final bool motion;
+
+  @override
+  State<ProjectLauncher> createState() => _ProjectLauncherState();
+}
+
+class _ProjectLauncherState extends State<ProjectLauncher> {
+  bool _over = false;
+  bool _focus = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final width = MediaQuery.sizeOf(context).width;
+    final compact = width < 360;
+    final largeType = MediaQuery.textScalerOf(context).scale(16) > 21;
+    return GlassControl(
+      key: const ValueKey('projects-control'),
+      motion: widget.motion,
+      radius: 16,
+      child: TextButton(
+        onHover: (value) => setState(() => _over = value),
+        onFocusChange: (value) => setState(() => _focus = value),
+        onPressed: () => showProjects(context, motion: widget.motion),
+        style: ButtonStyle(
+          padding: const WidgetStatePropertyAll(EdgeInsets.only(right: 14)),
+          minimumSize: const WidgetStatePropertyAll(Size(0, 56)),
+          shape: WidgetStatePropertyAll(
+            RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          ),
+          overlayColor: widget.motion
+              ? const WidgetStatePropertyAll(Colors.transparent)
+              : null,
+          side: focusBorder(context, Colors.transparent, highlight: false),
+        ),
+        child: TweenAnimationBuilder<double>(
+          duration: widget.motion
+              ? const Duration(milliseconds: 320)
+              : Duration.zero,
+          curve: Curves.easeOutCubic,
+          tween: Tween(end: widget.motion && (_over || _focus) ? 1 : 0),
+          builder: (context, amount, _) => Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!largeType)
+                SizedBox(
+                  key: const ValueKey('project-covers'),
+                  width: compact ? 94 : 114,
+                  height: 56,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      for (final (i, project) in projects.indexed)
+                        Positioned(
+                          left:
+                              (compact ? 25 : 32) +
+                              (i - 1) * ((compact ? 18 : 23) + 5 * amount),
+                          top:
+                              (i == 1 ? 5.0 : 10.0) - (i == 1 ? 7 : 3) * amount,
+                          child: Transform.rotate(
+                            angle: (i - 1) * (.18 + .13 * amount),
+                            child: CustomPaint(
+                              size: Size.square(compact ? 34 : 40),
+                              painter: CoverArt(project.$4),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              Flexible(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: colors.primary.withValues(
+                          alpha: .52 + .48 * amount,
+                        ),
+                      ),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    child: Text(
+                      'View projects',
+                      style: TextStyle(
+                        color: colors.primary,
+                        fontFamily: 'Inter',
+                        fontWeight: FontWeight.w600,
+                        fontSize: compact ? 14 : 16,
+                        letterSpacing: -.2,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 9),
+              Transform.translate(
+                offset: Offset(5 * amount, 0),
+                child: const Icon(Icons.arrow_forward_rounded, size: 22),
+              ),
+            ],
           ),
         ),
       ),

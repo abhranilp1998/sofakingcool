@@ -3,9 +3,8 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import 'package:url_launcher/link.dart';
 
 import 'card_reflection.dart';
 import 'glass.dart';
@@ -59,25 +58,50 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
   late Landscape selected = widget.landscape;
   late ThemeData theme = widget.landscape.theme;
   ThemeData? _fromTheme;
-  double _startInk = 1;
-  Scene? _previous;
   late Sculpture _start = Sculpture.forms[widget.landscape.index];
-  late final _fade =
-      AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 1100),
-        value: 1,
-      )..addStatusListener((status) {
-        if (status == AnimationStatus.completed && _previous != null) {
-          setState(() => _previous = null);
-        }
-      });
+  late Sculpture _startType = _start;
+  late Sculpture _settledType = _startType;
+  late final Ticker _ticker = createTicker(_tick);
+  final _fade = ValueNotifier(1.0);
+  Duration _lastTick = Duration.zero;
+  static const _duration = Duration(milliseconds: 1100);
+
+  // The renderer can pause while uploading a photo, compiling a shader, or
+  // resuming a background tab. Don't skip through the morph on the next frame.
+  void _tick(Duration elapsed) {
+    final dt = (elapsed - _lastTick).inMicroseconds.clamp(0, 50000);
+    _lastTick = elapsed;
+    final progress = _fade.value + dt / _duration.inMicroseconds;
+    if (progress >= .999999) {
+      _ticker.stop();
+      _fade.value = 1;
+    } else {
+      _fade.value = progress;
+    }
+  }
+
   double get _progress => Curves.easeInOutSine.transform(_fade.value);
-  // The palette, type and refraction share the sculpture's clock. Swap
-  // entire typefaces at the trough, never interpolate their font metrics.
+  Sculpture get _goal =>
+      Sculpture.forms[(scene?.landscape ?? widget.landscape).index];
+  Sculpture get _shape => _start.toward(_goal, _progress);
+  // Dissolve font faces in a shorter window. Retarget the actual mixture
+  // on interruption, just like the 3D surface, without blanking the copy.
+  Sculpture get _type {
+    // If an input lands during the brief dissolve, finish it immediately.
+    // Otherwise the next transition would hold two faces for 420 ms.
+    final settled = _startType.toward(
+      _settledType,
+      const Interval(0, .10, curve: Curves.easeOut).transform(_fade.value),
+    );
+    return settled.toward(
+      _goal,
+      const Interval(.38, .62, curve: Curves.easeInOut).transform(_fade.value),
+    );
+  }
+
   ThemeData get _currentTheme {
     final from = _fromTheme;
-    if (from == null || _fade.isCompleted) return theme;
+    if (from == null || _fade.value == 1) return theme;
     final base = _fade.value < .5 ? from : theme;
     return base.copyWith(
       colorScheme: ColorScheme.lerp(
@@ -93,24 +117,29 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
     );
   }
 
-  double get _ink {
-    if (_fromTheme == null || _fade.isCompleted) return 1;
-    final phase = _fade.value;
-    // A rapid second swipe may begin with the type only partly visible.
-    final start =
-        _startInk +
-        (1 - _startInk) *
-            Curves.easeOut.transform((phase / .25).clamp(0.0, 1.0));
-    final distance = ((phase - .5).abs() / .16).clamp(0.0, 1.0);
-    return start * Curves.easeOut.transform(distance);
-  }
-
-  Sculpture get _shape => _start.toward(
-    Sculpture.forms[(scene?.landscape ?? widget.landscape).index],
-    _progress,
-  );
   int _request = 0;
   final _cache = <Landscape, Scene>{};
+  final _loading = <Landscape, Future<Scene>>{};
+
+  Future<Scene> _decode(Landscape target) async {
+    try {
+      final next = await widget.load(landscape: target);
+      if (mounted) {
+        _cache[target] = next;
+      } else {
+        next.dispose();
+      }
+      return next;
+    } finally {
+      _loading.remove(target);
+    }
+  }
+
+  Future<Scene> _requestScene(Landscape target) {
+    final cached = _cache[target];
+    if (cached != null) return Future.value(cached);
+    return _loading.putIfAbsent(target, () => _decode(target));
+  }
 
   Scene? scene;
   final scroll = ScrollController();
@@ -129,7 +158,7 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
     if (target != selected) setState(() => selected = target);
     Scene next;
     try {
-      next = _cache[target] ?? await widget.load(landscape: target);
+      next = _cache[target] ?? await _requestScene(target);
     } catch (error) {
       if (!mounted || id != _request) return;
       debugPrint('Scene unavailable: $error');
@@ -137,32 +166,32 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not load ${target.title}. Try again.')),
       );
+      if (scene == null && target != widget.landscape) {
+        await _load(widget.landscape, persist: false);
+      }
       return;
     }
-    // A slower download must never undo a later swipe or save a stale choice.
-    if (!mounted || id != _request) {
-      if (!_cache.containsValue(next)) next.dispose();
-      return;
-    }
-    _cache[target] = next;
-    if (next == scene) return;
+    // A late decode can be reused, but only the latest input may transition.
+    if (!mounted || id != _request || next == scene) return;
     final animate =
         scene != null && motion && !MediaQuery.disableAnimationsOf(context);
-    // Capture the current volume, including any interrupted morph. Choose
-    // the most visible photo as the source when swipes arrive in a burst.
     _start = _shape;
-    _startInk = _ink;
+    _startType = _type;
+    final weights = _startType.weights;
+    _settledType = Sculpture.forms[weights.indexOf(weights.reduce(math.max))];
     _fromTheme = animate ? _currentTheme : null;
-    _previous = animate ? (_progress < .5 ? _previous ?? scene : scene) : null;
-    next.samplePrevious(_previous);
+    next.sampleLandscapes(_cache);
     setState(() {
       // A cached scene may still hold the pose from its last visit.
       next.frame.value = scene?.frame.value;
       scene = next;
       theme = target.theme;
     });
+    _ticker.stop();
     if (animate) {
-      _fade.forward(from: 0);
+      _lastTick = Duration.zero;
+      _fade.value = 0;
+      _ticker.start();
     } else {
       _fade.value = 1;
     }
@@ -186,20 +215,35 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
 
   void _reflect(KnotFrame frame) {
     scene?.reflect(frame);
-    if (_previous != null) {
+    if (_fade.value < 1) {
       for (final cached in _cache.values) {
         if (cached != scene) cached.reflect(frame);
       }
     }
   }
 
+  void _finishTransition() {
+    _ticker.stop();
+    _fade.value = 1;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // System animation preferences can change while a morph is underway.
+    if (_fade.value < 1 && MediaQuery.disableAnimationsOf(context)) {
+      _finishTransition();
+    }
+  }
+
   void _toggleMotion() {
     setState(() => motion = !motion);
-    if (!motion) _fade.value = 1;
+    if (!motion) _finishTransition();
   }
 
   @override
   void dispose() {
+    _ticker.dispose();
     _fade.dispose();
     reflection.dispose();
     for (final item in _cache.values) {
@@ -249,20 +293,20 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
         size.width < 960 &&
         size.height >= size.width * 1.16;
     final narrow = size.width < 620 || tablet;
-    final ink = enabled ? _ink : 1.0;
+    final type = enabled ? _type : _goal;
     final room = ((size.height - (narrow ? 600 : 490)) / (narrow ? 200 : 210))
         .clamp(0.0, 1.0);
     final gap = narrow ? 16.0 : 38.0;
     final short = !narrow && size.height < 410;
     final bar = short ? 48.0 : 54.0 + room * (narrow ? 30 : 50);
     const maxCardWidth = 848.0;
-    final previous = enabled ? _previous : null;
-    final blend = previous == null ? 1.0 : _progress;
+    final transitioning = enabled && _fade.value < 1;
     final form = enabled
         ? _shape
         : Sculpture.forms[(scene?.landscape ?? widget.landscape).index];
-    final layers = previous == null ? const <SceneLayer>[] : _layers(form);
-    if (scene?.cardMirror != null && ink == 1) {
+    final layers = transitioning ? _layers(form) : const <SceneLayer>[];
+    final projection = scene?.project(size, layers, form);
+    if (scene?.cardMirror != null && identical(type, _goal)) {
       reflection.prepare(
         size,
         MediaQuery.textScalerOf(context),
@@ -270,21 +314,26 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
         enabled,
       );
     }
-    Widget backdrop(Scene layer) => Stack(
-      fit: StackFit.expand,
-      children: [
-        RawImage(
-          image: layer.image,
-          fit: BoxFit.cover,
-          filterQuality: FilterQuality.medium,
-        ),
-        if (layer.water != null && enabled)
-          RepaintBoundary(
-            child: CustomPaint(
-              painter: WaterPainter(layer, pointer, pass: WaterPass.surface),
+    // Apply opacity during painting. Group opacity over a full-size image
+    // and water would otherwise need an extra screen-sized compositing layer
+    // per landscape, just when the GPU is also morphing the sculpture.
+    Widget backdrop(Scene layer, double opacity) => RepaintBoundary(
+      key: ObjectKey(layer),
+      child: layer.water != null && enabled
+          ? CustomPaint(
+              painter: WaterPainter(
+                layer,
+                pointer,
+                pass: WaterPass.surface,
+                opacity: opacity,
+              ),
+            )
+          : RawImage(
+              image: layer.image,
+              fit: BoxFit.cover,
+              opacity: AlwaysStoppedAnimation(opacity),
+              filterQuality: FilterQuality.medium,
             ),
-          ),
-      ],
     );
     return Scaffold(
       body: MouseRegion(
@@ -306,9 +355,15 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              if (layers.isEmpty && scene != null) backdrop(scene!),
-              for (final layer in layers)
-                Opacity(opacity: layer.opacity, child: backdrop(layer.scene)),
+              // Keep the foreground mounted when the number of photos changes.
+              Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (layers.isEmpty && scene != null) backdrop(scene!, 1),
+                  for (final layer in layers)
+                    backdrop(layer.scene, layer.opacity),
+                ],
+              ),
               if (scene?.cardMirror != null ||
                   (scene?.mirror != null && enabled))
                 IgnorePointer(
@@ -318,14 +373,13 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
                         scene!,
                         pointer,
                         pass: WaterPass.reflection,
-                        previous: previous,
+                        projection: projection,
                         form: form,
-                        blend: blend,
                         card: reflection,
                         scroll: scroll,
                         layers: layers,
                         motion: enabled,
-                        ink: ink,
+                        ink: type.weights.reduce(math.max),
                       ),
                     ),
                   ),
@@ -381,6 +435,7 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
                         child: SceneSwitcher(
                           dial: dial,
                           selection: selected,
+                          previewScene: _requestScene,
                           scene: scene,
                           layers: layers,
                           motion: enabled,
@@ -413,22 +468,16 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
                                     Expanded(
                                       child: Align(
                                         alignment: Alignment.centerLeft,
-                                        child: FittedBox(
-                                          fit: BoxFit.scaleDown,
-                                          child: Opacity(
-                                            opacity: ink,
-                                            alwaysIncludeSemantics: true,
-                                            child: Text(
-                                              'SofaKingCool',
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .headlineMedium!
-                                                  .copyWith(
-                                                    letterSpacing: -.68,
-                                                    fontSize: narrow ? 18 : 22,
-                                                  ),
-                                            ),
-                                          ),
+                                        child: _SceneTitle(
+                                          title: 'SofaKingCool',
+                                          type: type,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .headlineMedium!
+                                              .copyWith(
+                                                letterSpacing: -.68,
+                                                fontSize: narrow ? 18 : 22,
+                                              ),
                                         ),
                                       ),
                                     ),
@@ -476,12 +525,11 @@ class _ProfileState extends State<Profile> with SingleTickerProviderStateMixin {
                                               reflection: reflection,
                                               light: light,
                                               onFrame: _reflect,
-                                              previous: previous,
+                                              projection: projection,
                                               form: form,
-                                              blend: blend,
                                               narrow: narrow,
                                               room: room,
-                                              ink: ink,
+                                              type: type,
                                               tilt: tilt,
                                               motion: enabled,
                                               scene: scene,
@@ -631,6 +679,50 @@ class _Hint extends StatelessWidget {
   }
 }
 
+/// Paint aligned faces in a stable order. Fitting each separately avoids
+/// interpolating glyph metrics or shifting the controls as the name changes.
+class _SceneTitle extends StatelessWidget {
+  const _SceneTitle({
+    required this.title,
+    required this.type,
+    required this.style,
+    this.alignment = Alignment.centerLeft,
+  });
+  final String title;
+  final Sculpture type;
+  final TextStyle style;
+  final Alignment alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    final weights = type.weights;
+    final color = style.color ?? Colors.white;
+    return Semantics(
+      label: title,
+      excludeSemantics: true,
+      child: Stack(
+        alignment: alignment,
+        children: [
+          for (final item in Landscape.values)
+            if (weights[item.index] > 0)
+              FittedBox(
+                key: ValueKey(item),
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  title,
+                  style: style.copyWith(
+                    fontFamily: item.display,
+                    fontWeight: item.weight,
+                    color: color.withValues(alpha: weights[item.index]),
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+}
+
 class _Identity extends StatelessWidget {
   const _Identity({
     required this.tablet,
@@ -638,30 +730,28 @@ class _Identity extends StatelessWidget {
     required this.reflection,
     required this.narrow,
     required this.room,
-    required this.ink,
+    required this.type,
     required this.scene,
     required this.motion,
     required this.tilt,
     required this.light,
     required this.form,
     required this.onFrame,
-    required this.blend,
-    required this.previous,
+    required this.projection,
   });
   final bool tablet;
   final double cardWidth;
   final CardReflection reflection;
   final Sculpture form;
   final ValueChanged<KnotFrame> onFrame;
-  final double blend;
-  final Scene? previous;
+  final KnotProjection? projection;
   final ValueListenable<Offset> tilt;
   final ValueListenable<GlassLight> light;
   final Scene? scene;
   final bool motion;
   final bool narrow;
   final double room;
-  final double ink;
+  final Sculpture type;
 
   @override
   Widget build(BuildContext context) {
@@ -697,11 +787,8 @@ class _Identity extends StatelessWidget {
         shader: scene?.knot,
         onFrame: onFrame,
         form: form,
-        blend: blend,
-        oldBounds: previous?.imageBounds(screen),
-        shore: scene?.landscape.shore ?? 0,
         sceneIndex: scene?.landscape.index ?? 0,
-        imageBounds: scene?.imageBounds(screen),
+        projection: projection,
         motion: motion,
         tilt: tilt,
       ),
@@ -710,21 +797,20 @@ class _Identity extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     final name = Semantics(
       header: true,
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Text(
-          'Abhranil Paul',
-          textAlign: centered,
-          style: text.headlineMedium!.copyWith(
-            fontSize: headingSize,
-            height: 1.12,
-            letterSpacing: -headingSize * .038,
-            wordSpacing: headingSize * .075,
-            color: Colors.white,
-          ),
+      child: _SceneTitle(
+        title: 'Abhranil Paul',
+        type: type,
+        alignment: alignment,
+        style: text.headlineMedium!.copyWith(
+          fontSize: headingSize,
+          height: 1.12,
+          letterSpacing: -headingSize * .038,
+          wordSpacing: headingSize * .075,
+          color: Colors.white,
         ),
       ),
     );
+    final rubik = (type.ribbon + type.orbits).clamp(0.0, 1.0);
     final copy = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: showVertical
@@ -740,6 +826,7 @@ class _Identity extends StatelessWidget {
             Text(
               'CREATIVE DEVELOPER',
               style: text.labelLarge!.copyWith(
+                fontFamily: 'Inter',
                 fontSize: narrow ? 11.0 : 12.0,
                 height: 1.4,
                 letterSpacing: 2,
@@ -763,21 +850,26 @@ class _Identity extends StatelessWidget {
         // Measure both body faces, painting and exposing only the active
         // one. A single extra wrapped word must not move the buttons.
         ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 425),
-          child: IndexedStack(
+          constraints: const BoxConstraints(maxWidth: 402),
+          child: Stack(
             alignment: alignment,
-            index: text.bodyMedium!.fontFamily == 'Rubik' ? 1 : 0,
             children: [
-              for (final family in const ['Inter', 'Rubik'])
-                Text(
-                  'I build apps for navigating cities, making music and exploring the night sky.',
-                  textAlign: centered,
-                  style: text.bodyMedium!.copyWith(
-                    fontFamily: family,
-                    fontSize: narrow && !tablet ? 15.5 : 18,
-                    height: 1.5,
-                    color: colors.onSurfaceVariant,
-                    letterSpacing: -.14,
+              for (final (family, weight) in [
+                ('Inter', 1 - rubik),
+                ('Rubik', rubik),
+              ])
+                ExcludeSemantics(
+                  excluding: family == 'Rubik' ? rubik < .5 : rubik >= .5,
+                  child: Text(
+                    'I build apps for navigating cities, making music and exploring the night sky.',
+                    textAlign: centered,
+                    style: text.bodyMedium!.copyWith(
+                      fontFamily: family,
+                      fontSize: narrow && !tablet ? 15.5 : 18,
+                      height: 1.5,
+                      color: colors.onSurfaceVariant.withValues(alpha: weight),
+                      letterSpacing: -.14,
+                    ),
                   ),
                 ),
             ],
@@ -810,14 +902,9 @@ class _Identity extends StatelessWidget {
                     ? CrossAxisAlignment.center
                     : CrossAxisAlignment.start,
                 children: [
-                  Opacity(
-                    key: const ValueKey('profile-copy'),
-                    opacity: ink,
-                    alwaysIncludeSemantics: true,
-                    child: copy,
-                  ),
+                  copy,
                   SizedBox(height: showVertical ? 19 : 19 + 17 * room),
-                  _Actions(motion: motion),
+                  ProjectLauncher(motion: motion),
                 ],
               ),
             ),
@@ -871,95 +958,6 @@ class _Glint extends StatelessWidget {
         },
         child: copy,
       ),
-    );
-  }
-}
-
-class _Actions extends StatelessWidget {
-  const _Actions({required this.motion});
-  final bool motion;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final width = MediaQuery.sizeOf(context).width;
-    final small = width < 780;
-    final compact = width < 355;
-    final style = ButtonStyle(
-      minimumSize: const WidgetStatePropertyAll(Size(0, 56)),
-      padding: WidgetStatePropertyAll(
-        EdgeInsets.symmetric(
-          horizontal: compact
-              ? 8
-              : small
-              ? 15
-              : 23,
-          vertical: 14,
-        ),
-      ),
-      visualDensity: VisualDensity.standard,
-      shape: const WidgetStatePropertyAll(StadiumBorder()),
-      textStyle: WidgetStatePropertyAll(
-        Theme.of(context).textTheme.labelLarge!.copyWith(
-          fontFamily: 'Inter',
-          fontSize: compact ? 14 : 15,
-          fontWeight: FontWeight.w600,
-          letterSpacing: -.15,
-        ),
-      ),
-      backgroundColor: WidgetStatePropertyAll(colors.primary),
-      foregroundColor: WidgetStatePropertyAll(colors.onPrimary),
-      overlayColor: WidgetStatePropertyAll(
-        motion ? Colors.transparent : colors.onPrimary.withValues(alpha: .10),
-      ),
-      side: focusBorder(
-        context,
-        Colors.transparent,
-        filled: true,
-        highlight: !motion,
-      ),
-    );
-    return Wrap(
-      spacing: small ? 9 : 14,
-      runSpacing: 12,
-      alignment: WrapAlignment.center,
-      children: [
-        GlassControl(
-          key: const ValueKey('projects-control'),
-          motion: motion,
-          filled: true,
-          child: FilledButton.icon(
-            style: style,
-            iconAlignment: IconAlignment.end,
-            icon: const Icon(Icons.arrow_forward_rounded, size: 20),
-            label: const Text('View projects'),
-            onPressed: () => showProjects(context, motion: motion),
-          ),
-        ),
-        Link(
-          uri: Uri.https('github.com', '/abhranilp1998'),
-          target: LinkTarget.blank,
-          builder: (context, follow) => GlassControl(
-            key: const ValueKey('github-control'),
-            motion: motion,
-            child: OutlinedButton.icon(
-              style: style.copyWith(
-                backgroundColor: WidgetStatePropertyAll(
-                  colors.onPrimary.withValues(alpha: .32),
-                ),
-                foregroundColor: const WidgetStatePropertyAll(Colors.white),
-                overlayColor: WidgetStatePropertyAll(
-                  motion ? Colors.transparent : Colors.white12,
-                ),
-                side: focusBorder(context, Colors.white54, highlight: !motion),
-              ),
-              icon: const FaIcon(FontAwesomeIcons.github, size: 20),
-              label: const Text('GitHub'),
-              onPressed: follow,
-            ),
-          ),
-        ),
-      ],
     );
   }
 }

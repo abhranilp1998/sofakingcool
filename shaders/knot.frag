@@ -13,13 +13,14 @@ uniform vec2 uImageSize;
 uniform float uTime;
 uniform float uShore;
 uniform float uMirrorBase;
-uniform float uScene;
 uniform float uMirrorScale;
 uniform vec4 uForm;
-uniform float uBlend;
-uniform vec2 uOldScale;
-uniform sampler2D uSky;
-uniform sampler2D uOldSky;
+uniform vec4 uScaleX;
+uniform vec4 uScaleY;
+uniform sampler2D uLake;
+uniform sampler2D uAurora;
+uniform sampler2D uCanyon;
+uniform sampler2D uHarbour;
 out vec4 fragColor;
 
 const float tube = 0.176;
@@ -178,27 +179,31 @@ const float eyeDepth = 5.4;
 const float halfView = 1.035;
 const float water = 1.333;
 
-vec3 environment(vec2 uv, vec2 scale) {
-    vec3 current = texture(uSky,uv).rgb;
-    if (uBlend < 1.0) {
-        vec2 old = .5 + (uv-.5)*scale;
-        old = 1.0-abs(mod(old,2.0)-1.0);
-        current = mix(texture(uOldSky,old).rgb,current,uBlend);
-    }
-    return current;
+vec2 crop(vec2 uv, vec2 scale, bool project) {
+    if (!project) return uv;
+    // Mirror only after mapping into this landscape's crop.
+    return 1.0-abs(mod(.5+(uv-.5)*scale,2.0)-1.0);
+}
+
+vec3 environment(vec2 uv, bool project) {
+    vec3 sky = vec3(0.0);
+    if (uForm.x > 0.0) sky += uForm.x*texture(uLake,crop(uv,vec2(uScaleX.x,uScaleY.x),project)).rgb;
+    if (uForm.y > 0.0) sky += uForm.y*texture(uAurora,crop(uv,vec2(uScaleX.y,uScaleY.y),project)).rgb;
+    if (uForm.z > 0.0) sky += uForm.z*texture(uCanyon,crop(uv,vec2(uScaleX.z,uScaleY.z),project)).rgb;
+    if (uForm.w > 0.0) sky += uForm.w*texture(uHarbour,crop(uv,vec2(uScaleX.w,uScaleY.w),project)).rgb;
+    return sky;
 }
 
 vec3 sceneAt(vec2 pixel) {
-    // Mirror just the off-photo samples to avoid smearing the last texel.
-    vec2 uv = 1.0 - abs(mod(pixel/uImageSize,2.0)-1.0);
-    return environment(uv, uOldScale);
+    return environment(pixel/uImageSize,true);
 }
 
-// Only highlights/reflections see the surrounding environment. Transmission
-// below uses the actual exit position and the distance to the backdrop.
 vec3 reflectedSky(vec3 dir) {
-    vec2 uv = vec2(.5 + .49*dir.x, .52 - .46*dir.y);
-    return environment(uv, vec2(1.0));
+    return environment(vec2(.5 + .49*dir.x, .52 - .46*dir.y),false);
+}
+
+float shoreline(vec2 uv) {
+    return mix(waterMask(uv,uShore,0.0),waterMask(uv,uShore,2.0),uForm.z);
 }
 
 vec3 landscape(vec3 exitPoint, vec3 direction, vec3 incident, vec2 pixel) {
@@ -214,7 +219,7 @@ vec3 landscape(vec3 exitPoint, vec3 direction, vec3 incident, vec2 pixel) {
     vec2 photo = at / uImageSize;
     if (uShore > 0.0 && photo.y > uShore) {
         vec3 ripples = rippleField(photo,uShore,uTime);
-        at += waterMask(photo,uShore,uScene) * ripples.xy * vec2(.003,.007)*uImageSize;
+        at += shoreline(photo) * ripples.xy * vec2(.003,.007)*uImageSize;
     }
     // A small spread on the already bent path keeps dispersion at the edges.
     // Filter across the elongated pixel footprint. Fine details such as lit
@@ -313,7 +318,7 @@ void main() {
         float distanceFromObject = 1.0 - clamp(pixel.y/uSize.y,0.0,1.0);
         float distortion = .47+distanceFromObject;
         pixel += wave.xy * uSize * vec2(.078,.041)*distortion;
-        visibility = waterMask(waterUV,uShore,uScene) *
+        visibility = shoreline(waterUV) *
                      (.52+.42*wave.z)*(1.0-.40*distanceFromObject);
     }
     vec2 uv = 2.0*pixel/uSize - 1.0;

@@ -10,6 +10,8 @@ import 'package:material_ui/material_ui.dart';
 import 'knot_mesh.dart';
 import 'sculpture.dart';
 
+typedef KnotProjection = ({Rect bounds, double shore, List<Offset> scales});
+
 /// The reflected pass uses exactly the same pose as the visible sculpture.
 typedef KnotFrame = ({
   Rect bounds,
@@ -30,22 +32,16 @@ class Knot extends StatefulWidget {
     required this.shader,
     required this.tilt,
     required this.motion,
-    this.imageBounds,
+    this.projection,
     this.onFrame,
-    this.shore = 0,
     this.sceneIndex = 0,
     this.form,
-    this.blend = 1,
-    this.oldBounds,
   });
   final ValueChanged<KnotFrame>? onFrame;
-  final double shore;
   final int sceneIndex;
   final Sculpture? form;
-  final double blend;
-  final Rect? oldBounds;
   final ui.FragmentShader? shader;
-  final Rect? imageBounds;
+  final KnotProjection? projection;
   final ValueListenable<Offset> tilt;
   final bool motion;
 
@@ -279,17 +275,14 @@ class _KnotState extends State<Knot> with SingleTickerProviderStateMixin {
                       return CustomPaint(
                         painter: KnotPainter(
                           shader: widget.shader,
-                          imageBounds: widget.imageBounds,
+                          projection: widget.projection,
                           origin: _origin,
                           scroll: scroll,
                           orbit: orbit,
                           light: light,
                           time: time,
-                          shore: widget.shore,
                           sceneIndex: widget.sceneIndex,
                           form: widget.form,
-                          blend: widget.blend,
-                          oldBounds: widget.oldBounds,
                           phase: phase,
                           energy: energy,
                           pixelRatio: pixelRatio,
@@ -318,26 +311,20 @@ class KnotPainter extends CustomPainter {
     required this.pixelRatio,
     this.phase = 0,
     this.energy = 0,
-    this.imageBounds,
+    this.projection,
     this.origin,
     this.time = 0,
-    this.shore = 0,
     this.sceneIndex = 0,
     this.form,
-    this.blend = 1,
-    this.oldBounds,
     this.mirrorBase = 0,
     this.mirrorScale = 0,
     Listenable? scroll,
   }) : super(repaint: scroll);
-  final Rect? imageBounds;
+  final KnotProjection? projection;
   final Offset Function()? origin;
   final double time;
-  final double shore;
   final int sceneIndex;
   final Sculpture? form;
-  final double blend;
-  final Rect? oldBounds;
   final double mirrorBase;
   final double mirrorScale;
   final ui.FragmentShader? shader;
@@ -355,7 +342,8 @@ class KnotPainter extends CustomPainter {
       paintKnotMesh(canvas, size, orbit, shape);
       return;
     }
-    final bounds = imageBounds ?? (Offset.zero & size);
+    final bounds = projection?.bounds ?? (Offset.zero & size);
+    final scales = projection?.scales;
     final offset = (origin?.call() ?? Offset.zero) - bounds.topLeft;
     material
       ..setFloat(0, size.width)
@@ -373,17 +361,21 @@ class KnotPainter extends CustomPainter {
       ..setFloat(12, bounds.width)
       ..setFloat(13, bounds.height)
       ..setFloat(14, time)
-      ..setFloat(15, shore)
+      ..setFloat(15, projection?.shore ?? 0)
       ..setFloat(16, mirrorBase)
-      ..setFloat(17, sceneIndex.toDouble())
-      ..setFloat(18, mirrorScale)
-      ..setFloat(19, shape.knot)
-      ..setFloat(20, shape.ribbon)
-      ..setFloat(21, shape.stones)
-      ..setFloat(22, shape.orbits)
-      ..setFloat(23, blend)
-      ..setFloat(24, bounds.width / (oldBounds ?? bounds).width)
-      ..setFloat(25, bounds.height / (oldBounds ?? bounds).height);
+      ..setFloat(17, mirrorScale)
+      ..setFloat(18, shape.knot)
+      ..setFloat(19, shape.ribbon)
+      ..setFloat(20, shape.stones)
+      ..setFloat(21, shape.orbits);
+    for (var i = 0; i < 4; i++) {
+      final scale = scales == null || scales.isEmpty
+          ? const Offset(1, 1)
+          : scales[i];
+      material
+        ..setFloat(22 + i, scale.dx)
+        ..setFloat(26 + i, scale.dy);
+    }
     canvas.drawRect(
       (Offset.zero & size).inflate(mirrorBase > 0 ? size.width * .1 : 0),
       Paint()..shader = material,
@@ -393,15 +385,12 @@ class KnotPainter extends CustomPainter {
   @override
   bool shouldRepaint(KnotPainter old) =>
       orbit != old.orbit ||
-      imageBounds != old.imageBounds ||
+      projection != old.projection ||
       time != old.time ||
-      shore != old.shore ||
       mirrorBase != old.mirrorBase ||
       mirrorScale != old.mirrorScale ||
       sceneIndex != old.sceneIndex ||
       form != old.form ||
-      blend != old.blend ||
-      oldBounds != old.oldBounds ||
       origin != old.origin ||
       shader != old.shader ||
       light != old.light ||
